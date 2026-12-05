@@ -9531,15 +9531,31 @@ class DevOpsBackend(QObject):
             by_id = {r["repo_id"]: dict(r) for r in (rows or []) if r.get("repo_id")}
             proj = getattr(self, "selectedProject", "") or getattr(devops_helper, "AZURE_PROJECT_ID", "") or ""
             with self._cache_db._connection() as conn:
+                disabled_rows = conn.execute(
+                    "SELECT id, name FROM repositories WHERE is_disabled = 1"
+                ).fetchall()
+                disabled_ids = {str(dr["id"]) for dr in disabled_rows if dr["id"]}
+                disabled_names = {str(dr["name"] or "").lower() for dr in disabled_rows if dr["name"]}
+
+                for rid in list(by_id.keys()):
+                    entry = by_id[rid]
+                    rname_lower = str(entry.get("repo_name") or "").lower()
+                    if str(rid) in disabled_ids or (rname_lower and rname_lower in disabled_names):
+                        by_id.pop(rid, None)
+
                 repo_rows = conn.execute(
                     "SELECT id, name, project_id FROM repositories WHERE is_disabled = 0 ORDER BY name"
                 ).fetchall()
                 for rr in repo_rows:
                     rid = rr["id"]
+                    rname = rr["name"] or ""
+                    if "CANCEL" in rname or "DEPRECATE" in rname:
+                        by_id.pop(rid, None)
+                        continue
                     if rid and rid not in by_id:
                         by_id[rid] = {
                             "repo_id": rid,
-                            "repo_name": rr["name"],
+                            "repo_name": rname,
                             "project_id": rr["project_id"] or proj,
                             "backup_mode": self.backupMode,
                             "local_mirror_path": "",
@@ -9738,9 +9754,11 @@ class DevOpsBackend(QObject):
                 git_timeout_seconds=timeout_sec,
             )
             single_res = mgr.backup_single_repository(repo_dict, force=bool(force))
-            ok_cnt = 1 if single_res.get("status") == "OK" else 0
-            warn_cnt = 1 if single_res.get("status") == "SUBMODULE_WARN" else 0
-            fail_cnt = 1 if single_res.get("status") not in ("OK", "SUBMODULE_WARN") else 0
+            st = single_res.get("status")
+            ok_cnt = 1 if st == "OK" else 0
+            warn_cnt = 1 if st == "SUBMODULE_WARN" else 0
+            skipped_disabled = st == "SKIPPED_DISABLED"
+            fail_cnt = 0 if st in ("OK", "SUBMODULE_WARN", "SKIPPED_DISABLED") else 1
             return {
                 "project_id": proj,
                 "backup_mode": resolved_mode,
@@ -9750,6 +9768,7 @@ class DevOpsBackend(QObject):
                 "ok_count": ok_cnt,
                 "submodule_warning_count": warn_cnt,
                 "failed_count": fail_cnt,
+                "skipped_disabled": skipped_disabled,
                 "repositories": [single_res],
             }
 
@@ -9789,11 +9808,13 @@ class DevOpsBackend(QObject):
         }
 
         def _task(progress_callback=None, cancel_token=None):
-            target_repos = [
-                self._resolve_repo_dict_for_backup(rid, db=db, handler=handler, proj=proj)
-                for rid in sorted(non_ok_ids)
-                if rid
-            ]
+            target_repos = []
+            for rid in sorted(non_ok_ids):
+                if not rid:
+                    continue
+                r_dict = self._resolve_repo_dict_for_backup(rid, db=db, handler=handler, proj=proj)
+                if r_dict and not r_dict.get("isDisabled") and not r_dict.get("is_disabled"):
+                    target_repos.append(r_dict)
             mgr = LocalBackupManager(
                 target_dir=resolved_dir,
                 mode=resolved_mode,
@@ -10024,8 +10045,10 @@ class DevOpsBackend(QObject):
                 local_backup_mgr=local_backup_mgr,
                 force=bool(force),
             )
-            ok_cnt = 1 if single_res.get("status") == "OK" else 0
-            fail_cnt = 0 if ok_cnt == 1 else 1
+            st = single_res.get("status")
+            ok_cnt = 1 if st == "OK" else 0
+            skipped_disabled = st == "SKIPPED_DISABLED"
+            fail_cnt = 0 if (ok_cnt == 1 or skipped_disabled) else 1
             return {
                 "project_id": proj,
                 "forgejo_url": resolved_url,
@@ -10035,6 +10058,7 @@ class DevOpsBackend(QObject):
                 "total_repositories": 1,
                 "ok_count": ok_cnt,
                 "failed_count": fail_cnt,
+                "skipped_disabled": skipped_disabled,
                 "repositories": [single_res],
             }
 

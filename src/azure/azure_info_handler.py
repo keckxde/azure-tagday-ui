@@ -1593,6 +1593,21 @@ class AzureInfoHandler(AzureBaseClient):
         """
         try:
             repos = self.get_repositories(project_id)
+            if cache_db and hasattr(cache_db, "_connection") and repos:
+                try:
+                    disabled_ids = [
+                        (str(r["id"]),)
+                        for r in repos
+                        if isinstance(r, dict) and r.get("id") and r.get("isDisabled")
+                    ]
+                    if disabled_ids:
+                        with cache_db._connection() as conn:
+                            conn.executemany(
+                                "UPDATE repositories SET is_disabled = 1 WHERE id = ?",
+                                disabled_ids,
+                            )
+                except Exception as e:
+                    logger.debug("Error syncing disabled repository flags to cache: %s", e)
             if cache_db and hasattr(cache_db, "reconcile_deleted_repositories"):
                 try:
                     active_names = [r.get("name") for r in repos if r.get("name")]

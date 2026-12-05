@@ -28,6 +28,8 @@ from azure.migration_service import (
     LocalBackupManager,
     SubmoduleAuditor,
     _candidate_safe_directory_patterns,
+    _hidden_subprocess_kwargs,
+    _is_repo_disabled,
     build_git_auth_args,
     classify_submodule_url,
     ensure_git_safe_directories,
@@ -850,6 +852,268 @@ class TestPath2ForgejoStandbySync(unittest.TestCase):
             self.assertEqual(res.returncode, 0)
             self.assertEqual(call_count["n"], 2)
             mock_ensure.assert_called_once()
+
+    def test_disabled_repositories_are_ignored_for_git_mirroring_and_forgejo(self):
+        """
+        Verifies that disabled repositories (`isDisabled` / `is_disabled` / `raw_json` / SQLite cache)
+        are completely ignored during local Git mirroring, Forgejo standby sync, and DevOpsBackend
+        migration status listing.
+        """
+        from unittest.mock import patch
+        from gui.backend import DevOpsBackend
+
+        # 1. Helper checks
+        self.assertTrue(_is_repo_disabled({"id": "d1", "name": "D1", "isDisabled": True}))
+        self.assertTrue(_is_repo_disabled({"id": "d2", "name": "D2", "is_disabled": 1}))
+        self.assertTrue(_is_repo_disabled({"id": "d3", "name": "D3", "isDisabled": "true"}))
+        self.assertTrue(_is_repo_disabled({"id": "d4", "name": "D4", "is_disabled": "yes"}))
+        self.assertTrue(_is_repo_disabled({"id": "d5", "name": "D5", "raw_json": '{"isDisabled": true}'}))
+        self.assertFalse(_is_repo_disabled({"id": "a1", "name": "A1", "isDisabled": False}))
+
+        # Seed DB with an active repo, a disabled repo, and a repo initially marked active in DB
+        self.cache_db.save_repository("ForgejoProj", {"id": "r-active", "name": "CommonLib", "isDisabled": False}, 10)
+        self.cache_db.save_repository("ForgejoProj", {"id": "r-dis-db", "name": "DisabledInDb", "isDisabled": True}, 11)
+        self.cache_db.save_repository("ForgejoProj", {"id": "r-will-disable", "name": "NewlyDisabled", "isDisabled": False}, 12)
+        self.cache_db.save_repository("ForgejoProj", {"id": "r-cancel", "name": "CANCEL_OldApp", "isDisabled": False}, 13)
+        # Seed stale migration_status rows for the disabled repo and CANCEL repo
+        self.cache_db.save_migration_status({
+            "repo_id": "r-dis-db",
+            "repo_name": "DisabledInDb",
+            "project_id": "ForgejoProj",
+            "local_status": "FAILED",
+            "forgejo_status": "FAILED",
+            "last_error": "Old error before disable",
+        })
+        self.cache_db.save_migration_status({
+            "repo_id": "r-cancel",
+            "repo_name": "CANCEL_OldApp",
+            "project_id": "ForgejoProj",
+            "local_status": "PENDING",
+        })
+
+        # Fallback DB check when flag is omitted from repo dict
+        self.assertTrue(_is_repo_disabled({"id": "r-dis-db", "name": "DisabledInDb"}, cache_db=self.cache_db))
+        self.assertFalse(_is_repo_disabled({"id": "r-active", "name": "CommonLib"}, cache_db=self.cache_db))
+
+        # 2. LocalBackupManager.backup_single_repository skips disabled repo without invoking git
+        mgr = LocalBackupManager(
+            target_dir=self.backup_dir,
+            mode="mirror",
+            project_id="ForgejoProj",
+            cache_db=self.cache_db,
+            auto_configure_safe_directory=False,
+        )
+        with patch.object(mgr, "_run_git", side_effect=AssertionError("git must not run for disabled repo")):
+            single_res = mgr.backup_single_repository({"id": "r-dis-explicit", "name": "DisabledExplicit", "isDisabled": True})
+            self.assertEqual(single_res["status"], "SKIPPED_DISABLED")
+            self.assertEqual(single_res["action"], "SKIPPED_DISABLED")
+            self.assertFalse(os.path.exists(os.path.join(mgr.mirrors_dir, "DisabledExplicit.git")))
+
+            single_db_res = mgr.backup_single_repository({"id": "r-dis-db", "name": "DisabledInDb"})
+            self.assertEqual(single_db_res["status"], "SKIPPED_DISABLED")
+            self.assertFalse(os.path.exists(os.path.join(mgr.mirrors_dir, "DisabledInDb.git")))
+
+        # 3a. LocalBackupManager.backup_all_repositories with explicit repos list
+        explicit_repos = [
+            {"id": "r-active", "name": "CommonLib", "remoteUrl": self.common_remote, "webUrl": self.common_remote, "isDisabled": False, "last_push_id": 10},
+            {"id": "r-dis-a", "name": "DisabledRepoA", "remoteUrl": "/nonexistent/a", "isDisabled": True, "last_push_id": 20},
+            {"id": "r-dis-b", "name": "DisabledRepoB", "remoteUrl": "/nonexistent/b", "is_disabled": "true", "last_push_id": 21},
+        ]
+        manifest_explicit = mgr.backup_all_repositories(repos=explicit_repos, force=True)
+        self.assertEqual(manifest_explicit["total_repositories"], 1)
+        self.assertEqual(manifest_explicit["ok_count"], 1)
+        self.assertEqual(manifest_explicit["failed_count"], 0)
+        self.assertEqual(manifest_explicit["ignored_disabled_count"], 2)
+        self.assertTrue(os.path.isdir(os.path.join(mgr.mirrors_dir, "CommonLib.git")))
+        self.assertFalse(os.path.exists(os.path.join(mgr.mirrors_dir, "DisabledRepoA.git")))
+        self.assertFalse(os.path.exists(os.path.join(mgr.mirrors_dir, "DisabledRepoB.git")))
+
+        # 3b. LocalBackupManager.backup_all_repositories with live info_handler (also syncs is_disabled to cache)
+        mock_handler = MagicMock()
+        mock_handler.get_repositories.return_value = [
+            {"id": "r-active", "name": "CommonLib", "remoteUrl": self.common_remote, "webUrl": self.common_remote, "isDisabled": False, "last_push_id": 10},
+            {"id": "r-will-disable", "name": "NewlyDisabled", "remoteUrl": "/nonexistent/newdis", "isDisabled": True, "last_push_id": 12},
+            {"id": "r-cancel", "name": "CANCEL_OldApp", "remoteUrl": "/nonexistent/cancel", "isDisabled": False, "last_push_id": 13},
+        ]
+        mgr_live = LocalBackupManager(
+            target_dir=self.backup_dir,
+            mode="mirror",
+            info_handler=mock_handler,
+            project_id="ForgejoProj",
+            cache_db=self.cache_db,
+            auto_configure_safe_directory=False,
+        )
+        manifest_live = mgr_live.backup_all_repositories(force=False)
+        self.assertEqual(manifest_live["total_repositories"], 1)
+        self.assertEqual(manifest_live["ignored_disabled_count"], 1)
+        self.assertFalse(os.path.exists(os.path.join(mgr_live.mirrors_dir, "NewlyDisabled.git")))
+        # Verify cache_db updated is_disabled=1 for NewlyDisabled
+        with self.cache_db._connection() as conn:
+            row = conn.execute("SELECT is_disabled FROM repositories WHERE id = 'r-will-disable'").fetchone()
+            self.assertEqual(row["is_disabled"], 1)
+
+        # 3c. LocalBackupManager.backup_all_repositories cache_db fallback (info_handler fails)
+        with self.cache_db._connection() as conn:
+            conn.execute(
+                "UPDATE repositories SET web_url = ?, raw_json = ? WHERE id = 'r-active'",
+                (self.common_remote, json.dumps({"id": "r-active", "name": "CommonLib", "remoteUrl": self.common_remote, "isDisabled": False})),
+            )
+        mock_handler_fail = MagicMock()
+        mock_handler_fail.get_repositories.side_effect = RuntimeError("TFS offline")
+        mgr_fallback = LocalBackupManager(
+            target_dir=self.backup_dir,
+            mode="mirror",
+            info_handler=mock_handler_fail,
+            project_id="ForgejoProj",
+            cache_db=self.cache_db,
+            auto_configure_safe_directory=False,
+        )
+        manifest_fb = mgr_fallback.backup_all_repositories(force=False)
+        self.assertEqual(manifest_fb["total_repositories"], 1)
+        self.assertEqual(manifest_fb["repositories"][0]["repo_name"], "CommonLib")
+
+        # 4. ForgejoStandbySyncManager skips disabled repos
+        fg_client = ForgejoClient("http://forgejo.local:3000", "fg_token")
+        fg_client.ensure_org = MagicMock()
+        fg_client.ensure_repo = MagicMock(side_effect=lambda org_name, repo_name, default_branch="dev": {
+            "html_url": f"http://forgejo.local:3000/{org_name}/{repo_name}",
+            "clone_url": os.path.join(self.forgejo_git_dir, f"{repo_name}.git"),
+        })
+        fg_client.update_repo_metadata = MagicMock()
+        fg_client.migrate_pull_mirror = MagicMock()
+
+        sync_mgr = ForgejoStandbySyncManager(
+            forgejo_client=fg_client,
+            org_name="TestOrg",
+            strategy="pull_mirror",
+            backup_dir=self.backup_dir,
+            info_handler=mock_handler,
+            project_id="ForgejoProj",
+            cache_db=self.cache_db,
+        )
+        fg_single = sync_mgr.sync_single_repository({"id": "r-dis-db", "name": "DisabledInDb"})
+        self.assertEqual(fg_single["status"], "SKIPPED_DISABLED")
+        self.assertEqual(fg_single["action"], "SKIPPED_DISABLED")
+        fg_client.migrate_pull_mirror.assert_not_called()
+
+        fg_all_explicit = sync_mgr.sync_all_repositories(repos=[
+            {"id": "r-active", "name": "CommonLib", "remoteUrl": self.common_remote, "isDisabled": False},
+            {"id": "r-dis-a", "name": "DisabledRepoA", "remoteUrl": "/nonexistent/a", "isDisabled": True},
+        ])
+        self.assertEqual(fg_all_explicit["total_repositories"], 1)
+        self.assertEqual(fg_all_explicit["ok_count"], 1)
+        self.assertEqual(fg_all_explicit["ignored_disabled_count"], 1)
+        self.assertEqual(fg_client.migrate_pull_mirror.call_count, 1)
+
+        fg_client.migrate_pull_mirror.reset_mock()
+        fg_all_live = sync_mgr.sync_all_repositories()
+        self.assertEqual(fg_all_live["total_repositories"], 1)
+        self.assertEqual(fg_all_live["ignored_disabled_count"], 1)
+        self.assertEqual(fg_client.migrate_pull_mirror.call_count, 1)
+
+        # 5. DevOpsBackend.getMigrationStatusList() excludes disabled and CANCEL repos
+        backend = DevOpsBackend()
+        backend._cache_db = self.cache_db
+        backend._project_id = "ForgejoProj"
+        status_list = backend.getMigrationStatusList()
+        returned_names = [item["repo_name"] for item in status_list]
+        self.assertEqual(returned_names, ["CommonLib"])
+
+    def test_git_mirror_commands_run_hidden_without_terminal_window(self):
+        """
+        Verifies that `_hidden_subprocess_kwargs()` always sets `stdin=subprocess.DEVNULL`
+        and, on Windows (`os.name == 'nt'`), adds `CREATE_NO_WINDOW` and `STARTUPINFO`
+        with `SW_HIDE`, and that all subprocess calls in `ensure_git_safe_directories`,
+        `LocalBackupManager._run_git`, and `ForgejoStandbySyncManager._run_git_push_to_forgejo`
+        pass those kwargs without interfering with output capture or logging.
+        """
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        # Non-Windows check (or current OS): stdin=DEVNULL must always be present
+        base_kw = _hidden_subprocess_kwargs()
+        self.assertEqual(base_kw.get("stdin"), subprocess.DEVNULL)
+
+        class FakeStartupInfo:
+            def __init__(self):
+                self.dwFlags = 0
+                self.wShowWindow = None
+
+        fake_create_no_window = 0x08000000
+        fake_startf_useshowwindow = 0x00000001
+        fake_sw_hide = 0
+
+        with patch("azure.migration_service.os.name", "nt"), \
+             patch.object(subprocess, "CREATE_NO_WINDOW", fake_create_no_window, create=True), \
+             patch.object(subprocess, "STARTUPINFO", FakeStartupInfo, create=True), \
+             patch.object(subprocess, "STARTF_USESHOWWINDOW", fake_startf_useshowwindow, create=True), \
+             patch.object(subprocess, "SW_HIDE", fake_sw_hide, create=True):
+
+            win_kw = _hidden_subprocess_kwargs()
+            self.assertEqual(win_kw["stdin"], subprocess.DEVNULL)
+            self.assertEqual(win_kw["creationflags"], fake_create_no_window)
+            self.assertIsInstance(win_kw["startupinfo"], FakeStartupInfo)
+            self.assertTrue(win_kw["startupinfo"].dwFlags & fake_startf_useshowwindow)
+            self.assertEqual(win_kw["startupinfo"].wShowWindow, fake_sw_hide)
+
+            run_calls = []
+            def fake_run(cmd, **kwargs):
+                run_calls.append((cmd, kwargs))
+                if "show-ref" in cmd:
+                    return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="deadbeef refs/heads/dev\n", stderr="")
+                return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+            popen_calls = []
+            class FakePopen:
+                def __init__(self, cmd, **kwargs):
+                    popen_calls.append((cmd, kwargs))
+                    self.returncode = 0
+                def communicate(self, timeout=None):
+                    return ("mirror ok\n", "")
+
+            def _assert_hidden(kw):
+                self.assertEqual(kw.get("stdin"), subprocess.DEVNULL)
+                self.assertEqual(kw.get("creationflags"), fake_create_no_window)
+                si = kw.get("startupinfo")
+                self.assertIsInstance(si, FakeStartupInfo)
+                self.assertTrue(si.dwFlags & fake_startf_useshowwindow)
+                self.assertEqual(si.wShowWindow, fake_sw_hide)
+
+            with patch("subprocess.run", side_effect=fake_run), \
+                 patch("subprocess.Popen", side_effect=FakePopen):
+                ensure_git_safe_directories(["C:/mirrors"], include_wildcard=True)
+                self.assertGreaterEqual(len(run_calls), 2)
+                for _, kw in run_calls:
+                    _assert_hidden(kw)
+
+                mgr = LocalBackupManager(
+                    target_dir=self.backup_dir,
+                    mode="mirror",
+                    project_id="ForgejoProj",
+                    cache_db=self.cache_db,
+                    auto_configure_safe_directory=False,
+                )
+                git_res = mgr._run_git(["remote", "update", "--prune"], cwd=self.backup_dir)
+                self.assertEqual(git_res.returncode, 0)
+                self.assertIn("mirror ok", git_res.stdout)
+                self.assertEqual(len(popen_calls), 1)
+                _assert_hidden(popen_calls[0][1])
+
+                run_calls.clear()
+                fg_client = ForgejoClient("http://forgejo.local:3000", "tok")
+                sync_mgr = ForgejoStandbySyncManager(
+                    forgejo_client=fg_client,
+                    org_name="TestOrg",
+                    strategy="push",
+                    backup_dir=self.backup_dir,
+                    project_id="ForgejoProj",
+                    cache_db=self.cache_db,
+                )
+                push_res = sync_mgr._run_git_push_to_forgejo(self.backup_dir, "http://forgejo.local:3000/TestOrg/CommonLib.git")
+                self.assertEqual(push_res.returncode, 0)
+                self.assertEqual(len(run_calls), 2)
+                for _, kw in run_calls:
+                    _assert_hidden(kw)
 
 
 
