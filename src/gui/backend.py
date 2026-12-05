@@ -3954,7 +3954,8 @@ class DevOpsBackend(QObject):
                 tag_name=tag_name,
                 branch_name=target_branch,
                 message=message,
-                cache_db=self._cache_db
+                cache_db=self._cache_db,
+                fast_cache_update=True,
             )
 
             actual_repo = res.get("repo_name", repo_name_or_id)
@@ -3963,16 +3964,62 @@ class DevOpsBackend(QObject):
             success_msg = f"Successfully created tag '{actual_tag}' on repository '{actual_repo}' (branch '{res.get('branch_name', target_branch)}', commit {cid})"
             worker.log_message.emit(success_msg)
             logger.info(success_msg)
-            return success_msg
 
-        def _on_success(result_msg):
+            td_raw = None
+            if self._cache_db:
+                try:
+                    import generate_tagday_report
+                    td_raw = generate_tagday_report.load_tagday_data(self._cache_db, project_id=project_id)
+                except Exception as td_err:
+                    logger.debug("Could not precompute TagDay data after tag creation: %s", td_err)
+
+            return {
+                "_skip_full_refresh": True,
+                "message": success_msg,
+                "repo_id": res.get("repo_id", ""),
+                "repo_name": actual_repo,
+                "tag_name": actual_tag,
+                "branch_name": res.get("branch_name", target_branch),
+                "commit_id": res.get("commit_id", ""),
+                "td_raw": td_raw,
+            }
+
+        def _on_success(result):
+            result_msg = result.get("message", "") if isinstance(result, dict) else str(result)
+            if isinstance(result, dict):
+                if result.get("td_raw"):
+                    self._populate_tagday_data(result["td_raw"])
+
+                actual_repo = result.get("repo_name") or repo_name_or_id
+                actual_repo_id = result.get("repo_id") or ""
+                actual_tag = result.get("tag_name") or tag_name
+                if actual_tag and self._repositories:
+                    sem = utils.parse_semver_tuple(actual_tag)
+                    is_unstable = (sem != (0, 0, 0)) and bool(sem[1] % 2)
+                    target_keys = {
+                        str(k).strip().lower()
+                        for k in (repo_name_or_id, actual_repo, actual_repo_id)
+                        if k
+                    }
+                    updated_repos = False
+                    for repo_entry in self._repositories:
+                        entry_name = str(repo_entry.get("name") or "").strip().lower()
+                        entry_id = str(repo_entry.get("id") or "").strip().lower()
+                        if entry_name in target_keys or entry_id in target_keys:
+                            repo_entry["latest_tag"] = actual_tag
+                            if is_unstable:
+                                repo_entry["latest_unstable_tag"] = actual_tag
+                                repo_entry["unstable_tag"] = actual_tag
+                            else:
+                                repo_entry["latest_stable_tag"] = actual_tag
+                                repo_entry["stable_tag"] = actual_tag
+                            updated_repos = True
+                            break
+                    if updated_repos:
+                        self.repositoriesChanged.emit()
+
             self.logMessage.emit(f"✅ {result_msg}")
             self.tagCreated.emit(str(repo_name_or_id), str(tag_name), True, str(result_msg))
-            try:
-                self.load_interactive_reports()
-                self.refresh_all_data()
-            except Exception as ref_err:
-                logger.debug(f"Could not refresh interactive reports after tag creation: {ref_err}")
 
         def _on_error(err_msg):
             self.logMessage.emit(f"❌ Failed to create tag '{tag_name}' on '{repo_name_or_id}': {err_msg}")
@@ -3982,7 +4029,8 @@ class DevOpsBackend(QObject):
             _work,
             f"Tagging {repo_name_or_id}...",
             on_success=_on_success,
-            on_error=_on_error
+            on_error=_on_error,
+            skip_full_refresh=True,
         )
 
     @Slot(int, result=dict)
@@ -6045,7 +6093,7 @@ class DevOpsBackend(QObject):
         else:
             self.logMessage.emit(f"Report file does not exist: {path}. Please generate it first.")
 
-    def _run_worker(self, task_func, busy_msg="Working...", on_success=None, on_error=None):
+    def _run_worker(self, task_func, busy_msg="Working...", on_success=None, on_error=None, skip_full_refresh=False):
         logger.info(f"Starting background task: {busy_msg}")
         self.reset_auto_sync_timer()
         self._progress = 0
@@ -6054,7 +6102,15 @@ class DevOpsBackend(QObject):
         self._worker = TaskWorker(task_func)
         self._worker.progress.connect(self._on_worker_progress)
         self._worker.log_message.connect(self._on_worker_log)
-        self._worker.finished_task.connect(lambda success, result: self._on_worker_finished(success, result, on_success=on_success, on_error=on_error))
+        self._worker.finished_task.connect(
+            lambda success, result: self._on_worker_finished(
+                success,
+                result,
+                on_success=on_success,
+                on_error=on_error,
+                skip_full_refresh=skip_full_refresh,
+            )
+        )
         self._worker.start()
         return self._worker
 
@@ -6068,19 +6124,27 @@ class DevOpsBackend(QObject):
     def _on_worker_log(self, msg):
         logger.info(msg)
 
-    def _on_worker_finished(self, success, result_msg, on_success=None, on_error=None):
+    def _on_worker_finished(self, success, result_msg, on_success=None, on_error=None, skip_full_refresh=False):
         self._progress = 100 if success else 0
         self.progressChanged.emit()
         self.reset_auto_sync_timer()
 
+        should_skip_refresh = skip_full_refresh or (
+            isinstance(result_msg, dict) and bool(result_msg.get("_skip_full_refresh"))
+        )
         if isinstance(result_msg, dict) and "work_items" in result_msg:
             self._apply_computed_cache_data(result_msg)
-        else:
+        elif not should_skip_refresh:
             self.refresh_all_data()
 
         if success:
             self._set_busy(False, "Ready")
-            log_text = result_msg if isinstance(result_msg, str) else "Completed successfully"
+            if isinstance(result_msg, str):
+                log_text = result_msg
+            elif isinstance(result_msg, dict) and result_msg.get("message"):
+                log_text = result_msg["message"]
+            else:
+                log_text = "Completed successfully"
             logger.info(f"[COMPLETED] {log_text}")
             if on_success:
                 try:
