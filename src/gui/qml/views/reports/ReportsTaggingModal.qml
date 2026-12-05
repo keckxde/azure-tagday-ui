@@ -15,7 +15,7 @@ import "../../components"
         MouseArea {
             anchors.fill: parent
             onClicked: {
-                if (backend && !backend.isBusy)
+                if (!(backend && backend.isTagging))
                     root.tagModalOpen = false;
             }
         }
@@ -72,8 +72,7 @@ import "../../components"
                             color: parent.hovered ? "#30363d" : "transparent"
                         }
                         onClicked: {
-                            if (backend && !backend.isBusy)
-                                root.tagModalOpen = false;
+                            root.tagModalOpen = false;
                         }
                     }
                 }
@@ -328,7 +327,7 @@ import "../../components"
 
                     Button {
                         text: root.tagModalIsSuccess ? "Done" : "Cancel"
-                        enabled: backend ? !backend.isBusy : true
+                        enabled: true
                         contentItem: Text {
                             text: parent.text
                             font: parent.font
@@ -349,8 +348,8 @@ import "../../components"
                     Item { Layout.fillWidth: true }
 
                     Button {
-                        text: (backend && backend.isBusy) ? "Tagging..." : ("🏷️ Create Tag '" + root.tagModalTagName + "'")
-                        enabled: backend ? !backend.isBusy && root.tagModalRepo !== "" && root.tagModalTagName !== "" : false
+                        text: (backend && backend.isTagging) ? "Tagging..." : ("🏷️ Create Tag '" + root.tagModalTagName + "'")
+                        enabled: backend ? !backend.isTagging && root.tagModalRepo !== "" && root.tagModalTagName !== "" : false
                         font.weight: Font.Bold
                         contentItem: Text {
                             text: parent.text

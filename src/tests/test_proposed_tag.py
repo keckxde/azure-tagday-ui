@@ -1,7 +1,18 @@
+import os
 from datetime import date
 from unittest.mock import MagicMock
 import pytest
-from PySide6.QtCore import QCoreApplication
+from PySide6.QtCore import QCoreApplication, QUrl
+
+
+def _ensure_qt_app():
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtGui import QGuiApplication
+
+    app = QCoreApplication.instance()
+    if app is None:
+        app = QGuiApplication([])
+    return app
 
 from src.utils import propose_next_tag, parse_semver_tuple
 
@@ -136,10 +147,7 @@ def test_sync_single_repository_fetches_and_persists():
 
 
 def test_backend_propose_and_branches():
-    if not QCoreApplication.instance():
-        app = QCoreApplication([])
-    else:
-        app = QCoreApplication.instance()
+    app = _ensure_qt_app()
 
     from src.gui.backend import DevOpsBackend
     
@@ -164,10 +172,7 @@ def test_backend_propose_and_branches():
 
 
 def test_proposed_tag_only_when_untagged_prs_exist(tmp_path):
-    if not QCoreApplication.instance():
-        app = QCoreApplication([])
-    else:
-        app = QCoreApplication.instance()
+    app = _ensure_qt_app()
 
     from src.gui.backend import DevOpsBackend
     from azure import AzureDevOpsCache
@@ -233,10 +238,7 @@ def test_proposed_tag_only_when_untagged_prs_exist(tmp_path):
 
 
 def test_create_tag_async_worker():
-    if not QCoreApplication.instance():
-        app = QCoreApplication([])
-    else:
-        app = QCoreApplication.instance()
+    app = _ensure_qt_app()
 
     from src.gui.backend import DevOpsBackend
 
@@ -268,10 +270,7 @@ def test_create_tag_async_worker():
 
 
 def test_create_tag_async_default_instance_no_attribute_error(monkeypatch):
-    if not QCoreApplication.instance():
-        app = QCoreApplication([])
-    else:
-        app = QCoreApplication.instance()
+    app = _ensure_qt_app()
 
     from src.gui.backend import DevOpsBackend
     import devops_helper
@@ -361,10 +360,7 @@ def test_create_repository_tag_fast_cache_update(tmp_path):
 
 
 def test_create_tag_async_non_blocking_success_and_error(tmp_path, monkeypatch):
-    if not QCoreApplication.instance():
-        app = QCoreApplication([])
-    else:
-        app = QCoreApplication.instance()
+    app = _ensure_qt_app()
 
     from src.gui.backend import DevOpsBackend
     from azure import AzureDevOpsCache
@@ -403,6 +399,12 @@ def test_create_tag_async_non_blocking_success_and_error(tmp_path, monkeypatch):
             "unstable_tag": "-",
         }
     ]
+
+    # Simulate another active background task (e.g. Git Mirror backup or Sync)
+    sentinel_worker = object()
+    backend._is_busy = True
+    backend._worker = sentinel_worker
+    backend._status_message = "Backing up repositories..."
 
     backend.refresh_all_data = MagicMock()
     backend.load_interactive_reports = MagicMock()
@@ -443,18 +445,35 @@ def test_create_tag_async_non_blocking_success_and_error(tmp_path, monkeypatch):
     emitted_tags = []
     repo_changed_count = []
     tagday_changed_count = []
+    tagging_states = []
     backend.tagCreated.connect(lambda r, t, s, m: emitted_tags.append((r, t, s, m)))
     backend.repositoriesChanged.connect(lambda: repo_changed_count.append(1))
     backend.tagDayDataChanged.connect(lambda: tagday_changed_count.append(1))
+    backend.isTaggingChanged.connect(lambda: tagging_states.append(backend.isTagging))
 
-    # 1. Success path with stable tag (even minor: 02)
+    # 1. Success path while backend._is_busy == True (dedicated _tag_worker)
+    assert backend.isTagging is False
     worker = backend.create_tag_async("FastRepo", "v01.02.2639", "dev", "Release tag")
     assert worker is not None
+    assert backend._tag_worker is worker
+    assert backend.isTagging is True
+    assert backend._is_busy is True
+    assert backend._worker is sentinel_worker
+
+    # Concurrent duplicate call while _is_tagging == True must be ignored
+    duplicate_worker = backend.create_tag_async("FastRepo", "v01.02.2640", "dev", "Duplicate tag")
+    assert duplicate_worker is None
+
     worker.wait(5000)
     app.processEvents()
 
-    assert len(run_worker_calls) == 1
-    assert run_worker_calls[0].get("skip_full_refresh") is True
+    assert len(run_worker_calls) == 0
+    assert backend.isTagging is False
+    assert backend._tag_worker is None
+    assert tagging_states == [True, False]
+    assert backend._is_busy is True
+    assert backend._worker is sentinel_worker
+    assert backend._status_message == "Backing up repositories..."
     assert len(emitted_tags) == 1
     assert emitted_tags[0][:3] == ("FastRepo", "v01.02.2639", True)
     assert backend._repositories[0]["latest_stable_tag"] == "v01.02.2639"
@@ -473,18 +492,26 @@ def test_create_tag_async_non_blocking_success_and_error(tmp_path, monkeypatch):
     worker2.wait(5000)
     app.processEvents()
 
+    assert backend.isTagging is False
     assert backend._repositories[0]["latest_unstable_tag"] == "v01.03.2639"
     assert backend._repositories[0]["latest_stable_tag"] == "v01.02.2639"
     backend.refresh_all_data.assert_not_called()
     backend.load_interactive_reports.assert_not_called()
 
-    # 3. Error path must also never trigger refresh_all_data or load_interactive_reports
+    # 3. Error path must reset isTagging and never trigger refresh_all_data or load_interactive_reports
+    tagging_states.clear()
     mock_handler.create_repository_tag.side_effect = RuntimeError("Tag already exists")
     worker3 = backend.create_tag_async("FastRepo", "v01.04.2639", "dev", "Broken tag")
     assert worker3 is not None
+    assert backend.isTagging is True
     worker3.wait(5000)
     app.processEvents()
 
+    assert backend.isTagging is False
+    assert backend._tag_worker is None
+    assert tagging_states == [True, False]
+    assert backend._is_busy is True
+    assert backend._worker is sentinel_worker
     assert len(emitted_tags) == 3
     assert emitted_tags[2][0] == "FastRepo"
     assert emitted_tags[2][1] == "v01.04.2639"
@@ -492,6 +519,24 @@ def test_create_tag_async_non_blocking_success_and_error(tmp_path, monkeypatch):
     assert "Tag already exists" in emitted_tags[2][3]
     backend.refresh_all_data.assert_not_called()
     backend.load_interactive_reports.assert_not_called()
+
+
+def test_reports_tagging_modal_qml_compiles_without_is_busy():
+    _ensure_qt_app()
+    from PySide6.QtQml import QQmlApplicationEngine, QQmlComponent
+
+    base_src_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    modal_qml = os.path.join(base_src_dir, "gui", "qml", "views", "reports", "ReportsTaggingModal.qml")
+    assert os.path.isfile(modal_qml)
+
+    with open(modal_qml, "r", encoding="utf-8") as f:
+        qml_source = f.read()
+    assert "backend.isBusy" not in qml_source
+    assert "backend.isTagging" in qml_source
+
+    engine = QQmlApplicationEngine()
+    comp = QQmlComponent(engine, QUrl.fromLocalFile(modal_qml))
+    assert not comp.isError(), f"ReportsTaggingModal.qml errors: {[e.toString() for e in comp.errors()]}"
 
 
 

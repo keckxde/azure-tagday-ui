@@ -80,6 +80,7 @@ class DevOpsBackend(QObject):
     statusMessageChanged = Signal()
     progressChanged = Signal()
     connectionLost = Signal(str)            # error description on repository server disconnect
+    isTaggingChanged = Signal()
     tagCreated = Signal(str, str, bool, str) # repo_name, tag_name, success, message
     reportsDirChanged = Signal()
     teamMotivationChanged = Signal()
@@ -121,9 +122,11 @@ class DevOpsBackend(QObject):
     def __init__(self, parent=None):
         super().__init__(parent)
         self._is_busy = False
+        self._is_tagging = False
         self._status_message = "Ready"
         self._progress = 0
         self._worker = None
+        self._tag_worker = None
 
         # Font size & UI Scaling
         user_cfg = _load_user_settings()
@@ -1344,6 +1347,10 @@ class DevOpsBackend(QObject):
     @Property(bool, notify=busyChanged)
     def isBusy(self):
         return self._is_busy
+
+    @Property(bool, notify=isTaggingChanged)
+    def isTagging(self) -> bool:
+        return bool(getattr(self, "_is_tagging", False))
 
     @Property(str, notify=statusMessageChanged)
     def statusMessage(self):
@@ -3931,9 +3938,10 @@ class DevOpsBackend(QObject):
     @Slot(str, str, str, str)
     def create_tag_async(self, repo_name_or_id, tag_name, branch_name="dev", message=""):
         """
-        Creates a Git tag on the specified branch (default 'dev') in TFS / Azure DevOps in background.
+        Creates a Git tag on the specified branch (default 'dev') in TFS / Azure DevOps in background
+        using a dedicated worker independent of the main busy/sync worker.
         """
-        if self._is_busy:
+        if getattr(self, "_is_tagging", False):
             return
 
         def _work(worker):
@@ -4025,13 +4033,32 @@ class DevOpsBackend(QObject):
             self.logMessage.emit(f"❌ Failed to create tag '{tag_name}' on '{repo_name_or_id}': {err_msg}")
             self.tagCreated.emit(str(repo_name_or_id), str(tag_name), False, str(err_msg))
 
-        return self._run_worker(
-            _work,
-            f"Tagging {repo_name_or_id}...",
-            on_success=_on_success,
-            on_error=_on_error,
-            skip_full_refresh=True,
-        )
+        def _on_tag_finished(success, result):
+            self._is_tagging = False
+            self._tag_worker = None
+            self.isTaggingChanged.emit()
+            if success:
+                try:
+                    _on_success(result)
+                except Exception as exc:
+                    logger.error(f"Error in create_tag_async on_success callback: {exc}")
+            else:
+                err_msg = str(result or "Unknown error")
+                logger.error(f"[FAILED] Tagging failed: {err_msg}")
+                try:
+                    _on_error(err_msg)
+                except Exception as exc:
+                    logger.error(f"Error in create_tag_async on_error callback: {exc}")
+
+        self._is_tagging = True
+        self.isTaggingChanged.emit()
+
+        worker = TaskWorker(_work)
+        self._tag_worker = worker
+        worker.log_message.connect(self._on_worker_log)
+        worker.finished_task.connect(_on_tag_finished)
+        worker.start()
+        return worker
 
     @Slot(int, result=dict)
     @Slot(int, str, str, bool, bool, bool, str, int, str, bool, result="QVariantMap")
