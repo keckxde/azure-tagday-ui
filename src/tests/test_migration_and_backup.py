@@ -1115,6 +1115,190 @@ class TestPath2ForgejoStandbySync(unittest.TestCase):
                 for _, kw in run_calls:
                     _assert_hidden(kw)
 
+    def test_migration_settings_persisted_and_restored_per_project(self):
+        """
+        Verifies per-project persistence and restoration of all 8 Git-Mirror / Migration
+        settings across SQLite `project_config`, `user_settings["migration_by_project"]`,
+        `DevOpsBackend.switch_database`, `file_mirror_cli.resolve_mirror_configuration`,
+        and `SettingsMigrationTab.qml` compilation.
+        """
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        import copy
+        import devops_helper
+        import file_mirror_cli
+        import gui.backend as backend_mod
+        import gui.services.settings_service as settings_svc
+        from gui.backend import DevOpsBackend
+        from PySide6.QtGui import QGuiApplication
+        from PySide6.QtQml import QQmlApplicationEngine, QQmlComponent
+        from PySide6.QtCore import QUrl
+
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        _app = QGuiApplication.instance() or QGuiApplication([])
+
+        orig_project_id = devops_helper.AZURE_PROJECT_ID
+        orig_base_folder = devops_helper.BASE_FOLDER
+
+        db_a_path = os.path.join(self.tmp_dir.name, "tfs_cache_ProjectA.db")
+        db_b_path = os.path.join(self.tmp_dir.name, "tfs_cache_ProjectB.db")
+        db_a = AzureDevOpsCache(db_a_path)
+        db_b = AzureDevOpsCache(db_b_path)
+        with db_a._connection() as conn:
+            conn.execute(
+                "INSERT INTO projects (id, name, last_synced_at) VALUES (?, ?, ?)",
+                ("id-a", "ProjectA", "2026-12-05T08:00:00"),
+            )
+        with db_b._connection() as conn:
+            conn.execute(
+                "INSERT INTO projects (id, name, last_synced_at) VALUES (?, ?, ?)",
+                ("id-b", "ProjectB", "2026-12-05T08:00:00"),
+            )
+        db_a.set_config("AZURE_PROJECT_ID", "ProjectA")
+        db_a.set_config("PROJECT_NAME", "ProjectA")
+        db_b.set_config("AZURE_PROJECT_ID", "ProjectB")
+        db_b.set_config("PROJECT_NAME", "ProjectB")
+
+        reports_b = os.path.join(self.tmp_dir.name, "reports_b")
+        db_b.set_config("REPORTS_DIR", reports_b)
+
+        store = {
+            "db_path": db_a_path,
+            "migration": {
+                "backup_target_dir": "/legacy/global/backup",
+                "backup_mode": "worktree",
+                "forgejo_url": "http://legacy-forgejo:3000",
+            },
+        }
+
+        def _fake_load():
+            return copy.deepcopy(store)
+
+        def _fake_save(cfg):
+            store.clear()
+            store.update(copy.deepcopy(cfg))
+
+        backup_dir_a = os.path.join(self.tmp_dir.name, "backup_proj_a")
+        backup_dir_b = os.path.join(self.tmp_dir.name, "backup_proj_b")
+
+        try:
+            with patch.object(backend_mod, "_load_user_settings", side_effect=_fake_load), \
+                 patch.object(backend_mod, "_save_user_settings", side_effect=_fake_save), \
+                 patch.object(settings_svc, "load_user_settings", side_effect=_fake_load), \
+                 patch.object(DevOpsBackend, "configureGitSafeDirectory", return_value=[]), \
+                 patch.object(DevOpsBackend, "startup_load_async", return_value=None):
+
+                backend = DevOpsBackend()
+                if hasattr(backend, "_auto_sync_timer") and backend._auto_sync_timer:
+                    backend._auto_sync_timer.stop()
+
+                mig_signals = []
+                backend.migrationSettingsChanged.connect(lambda: mig_signals.append(True))
+
+                self.assertTrue(backend.switch_database(db_a_path))
+                self.assertGreaterEqual(len(mig_signals), 1)
+                self.assertEqual(backend.selectedProject, "ProjectA")
+
+                # 1. Save all 8 settings on Project A
+                backend.backupTargetDir = backup_dir_a
+                backend.backupMode = "mirror"
+                backend.setBackupGitTimeoutMinutes(0)
+                backend.forgejoUrl = "http://forgejo-a.local:3000/"
+                backend.forgejoToken = "token-a-secret"
+                backend.forgejoOrg = "OrgAlpha"
+                backend.forgejoStrategy = "pull_mirror"
+                backend.autoStandbySync = True
+
+                # Verify SQLite project_config on Project A
+                cfg_a = db_a.get_all_config()
+                self.assertEqual(cfg_a.get("BACKUP_TARGET_DIR"), backup_dir_a)
+                self.assertEqual(cfg_a.get("BACKUP_MODE"), "mirror")
+                self.assertEqual(cfg_a.get("BACKUP_GIT_TIMEOUT_MINUTES"), "0")
+                self.assertEqual(cfg_a.get("FORGEJO_URL"), "http://forgejo-a.local:3000")
+                self.assertEqual(cfg_a.get("FORGEJO_TOKEN"), "token-a-secret")
+                self.assertEqual(cfg_a.get("FORGEJO_ORG"), "OrgAlpha")
+                self.assertEqual(cfg_a.get("FORGEJO_STRATEGY"), "pull_mirror")
+                self.assertEqual(cfg_a.get("AUTO_STANDBY_SYNC"), "true")
+
+                # Verify migration_by_project["ProjectA"]
+                proj_a_cfg = store.get("migration_by_project", {}).get("ProjectA", {})
+                self.assertEqual(proj_a_cfg.get("backup_target_dir"), backup_dir_a)
+                self.assertEqual(proj_a_cfg.get("backup_mode"), "mirror")
+                self.assertEqual(proj_a_cfg.get("git_timeout_minutes"), 0)
+                self.assertEqual(proj_a_cfg.get("forgejo_url"), "http://forgejo-a.local:3000")
+                self.assertEqual(proj_a_cfg.get("forgejo_token"), "token-a-secret")
+                self.assertEqual(proj_a_cfg.get("forgejo_org"), "OrgAlpha")
+                self.assertEqual(proj_a_cfg.get("forgejo_strategy"), "pull_mirror")
+                self.assertIs(proj_a_cfg.get("auto_standby_sync"), True)
+
+                # 2. Switch to Project B -> must get Project B's own defaults (NO leakage from Project A or legacy!)
+                mig_signals.clear()
+                self.assertTrue(backend.switch_database(db_b_path))
+                self.assertGreaterEqual(len(mig_signals), 1)
+                self.assertEqual(backend.selectedProject, "ProjectB")
+                self.assertEqual(backend.backupTargetDir, os.path.join(reports_b, "backup"))
+                self.assertEqual(backend.backupMode, "both")
+                self.assertEqual(backend.backupGitTimeoutMinutes, 60)
+                self.assertEqual(backend.forgejoUrl, "")
+                self.assertEqual(backend.forgejoToken, "")
+                self.assertEqual(backend.forgejoOrg, "ProjectB")
+                self.assertEqual(backend.forgejoStrategy, "push")
+                self.assertFalse(backend.autoStandbySync)
+
+                # Save distinct settings on Project B
+                backend.backupTargetDir = backup_dir_b
+                backend.backupMode = "worktree"
+                backend.setBackupGitTimeoutMinutes(120)
+                backend.forgejoUrl = "https://forgejo-b.local:3443"
+                backend.forgejoToken = "token-b-secret"
+                backend.forgejoOrg = "OrgBeta"
+                backend.forgejoStrategy = "push"
+                backend.autoStandbySync = False
+
+                # 3. Switch back to Project A -> all exact settings restored & signal emitted
+                mig_signals.clear()
+                self.assertTrue(backend.switch_database(db_a_path))
+                self.assertGreaterEqual(len(mig_signals), 1)
+                self.assertEqual(backend.selectedProject, "ProjectA")
+                self.assertEqual(backend.backupTargetDir, backup_dir_a)
+                self.assertEqual(backend.backupMode, "mirror")
+                self.assertEqual(backend.backupGitTimeoutMinutes, 0)
+                self.assertEqual(backend.forgejoUrl, "http://forgejo-a.local:3000")
+                self.assertEqual(backend.forgejoToken, "token-a-secret")
+                self.assertEqual(backend.forgejoOrg, "OrgAlpha")
+                self.assertEqual(backend.forgejoStrategy, "pull_mirror")
+                self.assertTrue(backend.autoStandbySync)
+
+                # 4. Verify file_mirror_cli.resolve_mirror_configuration reads per-project SQLite settings
+                resolved_a = file_mirror_cli.resolve_mirror_configuration(SimpleNamespace(db_path=db_a_path))
+                self.assertEqual(resolved_a["project_id"], "ProjectA")
+                self.assertEqual(resolved_a["target_dir"], os.path.abspath(backup_dir_a))
+                self.assertEqual(resolved_a["mode"], "mirror")
+                self.assertEqual(resolved_a["git_timeout_minutes"], 0)
+                self.assertEqual(resolved_a["forgejo_url"], "http://forgejo-a.local:3000")
+                self.assertEqual(resolved_a["forgejo_token"], "token-a-secret")
+                self.assertEqual(resolved_a["forgejo_org"], "OrgAlpha")
+                self.assertEqual(resolved_a["forgejo_strategy"], "pull_mirror")
+
+                resolved_b = file_mirror_cli.resolve_mirror_configuration(SimpleNamespace(db_path=db_b_path))
+                self.assertEqual(resolved_b["project_id"], "ProjectB")
+                self.assertEqual(resolved_b["target_dir"], os.path.abspath(backup_dir_b))
+                self.assertEqual(resolved_b["mode"], "worktree")
+                self.assertEqual(resolved_b["git_timeout_minutes"], 120)
+                self.assertEqual(resolved_b["forgejo_url"], "https://forgejo-b.local:3443")
+                self.assertEqual(resolved_b["forgejo_token"], "token-b-secret")
+                self.assertEqual(resolved_b["forgejo_org"], "OrgBeta")
+                self.assertEqual(resolved_b["forgejo_strategy"], "push")
+
+            # 5. Verify SettingsMigrationTab.qml compiles with zero QML errors
+            engine = QQmlApplicationEngine()
+            mig_qml = os.path.join(src_dir, "gui", "qml", "views", "settings", "SettingsMigrationTab.qml")
+            comp = QQmlComponent(engine, QUrl.fromLocalFile(mig_qml))
+            self.assertFalse(comp.isError(), f"SettingsMigrationTab.qml errors: {[e.toString() for e in comp.errors()]}")
+        finally:
+            devops_helper.AZURE_PROJECT_ID = orig_project_id
+            devops_helper.BASE_FOLDER = orig_base_folder
+
 
 
 

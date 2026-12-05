@@ -38,10 +38,39 @@ ColumnLayout {
         return out;
     }
 
+    function syncMigrationInputsFromBackend() {
+        if (!backend) return;
+        if (!backupDirInput.activeFocus) {
+            var targetDir = backend.backupTargetDir || "";
+            if (backupDirInput.text !== targetDir) {
+                backupDirInput.text = targetDir;
+            }
+        }
+        if (!forgejoUrlInput.activeFocus) {
+            var fgUrl = backend.forgejoUrl || "";
+            if (forgejoUrlInput.text !== fgUrl) {
+                forgejoUrlInput.text = fgUrl;
+            }
+        }
+        if (!forgejoOrgInput.activeFocus) {
+            var fgOrg = backend.forgejoOrg || "";
+            if (forgejoOrgInput.text !== fgOrg) {
+                forgejoOrgInput.text = fgOrg;
+            }
+        }
+        if (!forgejoTokenInput.activeFocus) {
+            var fgToken = backend.forgejoToken || "";
+            if (forgejoTokenInput.text !== fgToken) {
+                forgejoTokenInput.text = fgToken;
+            }
+        }
+    }
+
     function refreshMigrationModels() {
         if (!backend) return;
         submoduleAuditEntries = backend.getSubmoduleAuditList() || [];
         migrationStatusEntries = backend.getMigrationStatusList() || [];
+        syncMigrationInputsFromBackend();
     }
 
     Component.onCompleted: {

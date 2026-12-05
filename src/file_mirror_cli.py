@@ -184,6 +184,13 @@ def resolve_mirror_configuration(args: argparse.Namespace) -> Dict[str, Any]:
         full_tfs_url = f"{base_url}/{collection}"
 
     # 3. Resolve Target Directory & Backup Mode
+    by_proj = user_cfg.get("migration_by_project") if isinstance(user_cfg.get("migration_by_project"), dict) else {}
+    proj_mig_cfg: Dict[str, Any] = {}
+    if project_id and isinstance(by_proj.get(project_id), dict):
+        proj_mig_cfg = by_proj[project_id]
+    elif db_path and isinstance(by_proj.get(os.path.abspath(db_path)), dict):
+        proj_mig_cfg = by_proj[os.path.abspath(db_path)]
+
     reports_dir = (
         db_cfg.get("REPORTS_DIR")
         or db_cfg.get("BASE_FOLDER")
@@ -193,6 +200,8 @@ def resolve_mirror_configuration(args: argparse.Namespace) -> Dict[str, Any]:
     target_dir = (
         getattr(args, "target_dir", None)
         or os.getenv("AZURE_BACKUP_DIR")
+        or db_cfg.get("BACKUP_TARGET_DIR")
+        or proj_mig_cfg.get("backup_target_dir")
         or mig_cfg.get("backup_target_dir")
         or os.path.join(reports_dir, "backup")
     )
@@ -201,6 +210,8 @@ def resolve_mirror_configuration(args: argparse.Namespace) -> Dict[str, Any]:
     mode = (
         getattr(args, "mode", None)
         or os.getenv("AZURE_BACKUP_MODE")
+        or db_cfg.get("BACKUP_MODE")
+        or proj_mig_cfg.get("backup_mode")
         or mig_cfg.get("backup_mode")
         or "mirror"
     ).strip().lower()
@@ -211,32 +222,53 @@ def resolve_mirror_configuration(args: argparse.Namespace) -> Dict[str, Any]:
     forgejo_url = (
         getattr(args, "forgejo_url", None)
         or os.getenv("FORGEJO_URL")
+        or db_cfg.get("FORGEJO_URL")
+        or proj_mig_cfg.get("forgejo_url")
         or mig_cfg.get("forgejo_url")
         or ""
     ).strip().rstrip("/")
     forgejo_token = (
         getattr(args, "forgejo_token", None)
         or os.getenv("FORGEJO_TOKEN")
+        or db_cfg.get("FORGEJO_TOKEN")
+        or proj_mig_cfg.get("forgejo_token")
         or mig_cfg.get("forgejo_token")
         or ""
     ).strip()
     forgejo_org = (
         getattr(args, "forgejo_org", None)
         or os.getenv("FORGEJO_ORG")
+        or db_cfg.get("FORGEJO_ORG")
+        or proj_mig_cfg.get("forgejo_org")
         or mig_cfg.get("forgejo_org")
         or project_id
     ).strip()
     forgejo_strategy = (
         getattr(args, "forgejo_strategy", None)
+        or os.getenv("FORGEJO_STRATEGY")
+        or db_cfg.get("FORGEJO_STRATEGY")
+        or proj_mig_cfg.get("forgejo_strategy")
         or mig_cfg.get("forgejo_strategy")
         or "push"
     ).strip().lower()
+    if forgejo_strategy not in ("push", "pull_mirror"):
+        forgejo_strategy = "push"
 
-    raw_timeout = (
-        getattr(args, "git_timeout_minutes", None)
-        if getattr(args, "git_timeout_minutes", None) is not None
-        else mig_cfg.get("git_timeout_minutes", 60)
-    )
+    raw_timeout = getattr(args, "git_timeout_minutes", None)
+    if raw_timeout is None:
+        env_timeout = os.getenv("AZURE_BACKUP_GIT_TIMEOUT_MINUTES")
+        if env_timeout is not None and env_timeout.strip() != "":
+            raw_timeout = env_timeout
+    if raw_timeout is None:
+        db_timeout = db_cfg.get("BACKUP_GIT_TIMEOUT_MINUTES")
+        if db_timeout is not None and str(db_timeout).strip() != "":
+            raw_timeout = db_timeout
+    if raw_timeout is None and proj_mig_cfg.get("git_timeout_minutes") is not None:
+        raw_timeout = proj_mig_cfg.get("git_timeout_minutes")
+    if raw_timeout is None and mig_cfg.get("git_timeout_minutes") is not None:
+        raw_timeout = mig_cfg.get("git_timeout_minutes")
+    if raw_timeout is None:
+        raw_timeout = 60
     try:
         git_timeout_minutes = max(0, int(raw_timeout))
     except (ValueError, TypeError):

@@ -96,6 +96,17 @@ class DevOpsBackend(QObject):
     repositoryBackupCompleted = Signal(dict)
     forgejoSyncCompleted = Signal(dict)
 
+    _MIGRATION_SETTING_DB_KEYS = {
+        "backup_mode": "BACKUP_MODE",
+        "backup_target_dir": "BACKUP_TARGET_DIR",
+        "git_timeout_minutes": "BACKUP_GIT_TIMEOUT_MINUTES",
+        "forgejo_url": "FORGEJO_URL",
+        "forgejo_token": "FORGEJO_TOKEN",
+        "forgejo_org": "FORGEJO_ORG",
+        "forgejo_strategy": "FORGEJO_STRATEGY",
+        "auto_standby_sync": "AUTO_STANDBY_SYNC",
+    }
+
     @staticmethod
     def _scale_for_font_mode(mode):
         m = (mode or "medium").lower()
@@ -588,6 +599,12 @@ class DevOpsBackend(QObject):
             self.changeFiltersChanged.emit()
         except Exception as e:
             logger.warning(f"Error reading project config from database: {e}")
+        finally:
+            if hasattr(self, "migrationSettingsChanged"):
+                try:
+                    self.migrationSettingsChanged.emit()
+                except Exception:
+                    pass
 
     @Property(str, notify=settingsChanged)
     def dbPath(self):
@@ -6362,12 +6379,16 @@ class DevOpsBackend(QObject):
                 p_row = conn.execute("SELECT name FROM projects ORDER BY last_synced_at DESC LIMIT 1").fetchone()
                 if p_row and p_row["name"]:
                     devops_helper.AZURE_PROJECT_ID = p_row["name"]
+                    self._project_id = p_row["name"]
+                    self._selected_project = ""
                     self._stats["project_name"] = p_row["name"]
                 elif not self._stats.get("project_name"):
                     base_name = os.path.splitext(os.path.basename(abs_path))[0]
                     if base_name.startswith("tfs_cache_"):
                         p_name = base_name.replace("tfs_cache_", "")
                         devops_helper.AZURE_PROJECT_ID = p_name
+                        self._project_id = p_name
+                        self._selected_project = ""
                         self._stats["project_name"] = p_name
 
             cfg = self._prune_missing_database_references(persist=False)
@@ -6383,6 +6404,7 @@ class DevOpsBackend(QObject):
 
             self.startup_load_async()
             self.settingsChanged.emit()
+            self.migrationSettingsChanged.emit()
             self.statsChanged.emit()
             logger.info(f"Switched active database to: {abs_path} (Project: {self._stats['project_name']})")
             return True
@@ -9396,12 +9418,90 @@ class DevOpsBackend(QObject):
     # Milestone 1 & Path 1: Submodule URL Auditor & Local Backup Manager
     # -------------------------------------------------------------------------
 
+    def _get_migration_project_key(self) -> str:
+        """Returns the active project identifier (or normalized DB path fallback) for per-project migration settings."""
+        proj = str(getattr(self, "selectedProject", "") or getattr(self, "_project_id", "") or "").strip()
+        if proj:
+            return proj
+        db_path = getattr(self, "_db_path", "") or getattr(getattr(self, "_cache_db", None), "db_path", "") or ""
+        db_path_str = str(db_path).strip()
+        if db_path_str and db_path_str != ":memory:":
+            return os.path.normpath(os.path.abspath(db_path_str))
+        return ""
+
+    def _get_migration_setting(self, field_name: str, default=None):
+        """
+        Reads a Git-Mirror / Migration setting with per-project isolation:
+        1. Active project SQLite DB `project_config` (`_MIGRATION_SETTING_DB_KEYS[field_name]`)
+        2. `user_settings["migration_by_project"][proj_key][field_name]`
+        3. Legacy global `user_settings["migration"]` / root key ONLY when `migration_by_project` is absent/empty
+        4. Provided `default`.
+        """
+        db_key = self._MIGRATION_SETTING_DB_KEYS.get(field_name)
+        cache_db = getattr(self, "_cache_db", None)
+        if db_key and cache_db is not None:
+            try:
+                db_val = cache_db.get_config(db_key)
+                if db_val is not None:
+                    return db_val
+            except Exception:
+                pass
+
+        cfg = _load_user_settings() or {}
+        by_proj = cfg.get("migration_by_project") if isinstance(cfg.get("migration_by_project"), dict) else {}
+        proj_key = self._get_migration_project_key()
+        if proj_key and isinstance(by_proj.get(proj_key), dict):
+            proj_mig = by_proj[proj_key]
+            if field_name in proj_mig and proj_mig[field_name] is not None:
+                return proj_mig[field_name]
+
+        if not by_proj:
+            mig = cfg.get("migration") if isinstance(cfg.get("migration"), dict) else {}
+            if field_name in mig and mig[field_name] is not None:
+                return mig[field_name]
+            if field_name in cfg and cfg[field_name] is not None:
+                return cfg[field_name]
+
+        return default
+
+    def _set_migration_setting(self, field_name: str, value) -> None:
+        """Persists a Git-Mirror / Migration setting to the active project SQLite DB and per-project user settings."""
+        db_key = self._MIGRATION_SETTING_DB_KEYS.get(field_name)
+        cache_db = getattr(self, "_cache_db", None)
+        if db_key and cache_db is not None:
+            try:
+                if isinstance(value, bool):
+                    db_str = "true" if value else "false"
+                elif value is None:
+                    db_str = ""
+                else:
+                    db_str = str(value)
+                cache_db.set_config(db_key, db_str)
+            except Exception as e:
+                logger.warning("Failed to persist migration setting %s to project DB: %s", db_key, e)
+
+        try:
+            cfg = _load_user_settings() or {}
+            proj_key = self._get_migration_project_key()
+            if proj_key:
+                by_proj = dict(cfg.get("migration_by_project") or {}) if isinstance(cfg.get("migration_by_project"), dict) else {}
+                proj_mig = dict(by_proj.get(proj_key) or {}) if isinstance(by_proj.get(proj_key), dict) else {}
+                proj_mig[field_name] = value
+                by_proj[proj_key] = proj_mig
+                cfg["migration_by_project"] = by_proj
+            else:
+                mig = dict(cfg.get("migration") or {}) if isinstance(cfg.get("migration"), dict) else {}
+                mig[field_name] = value
+                cfg["migration"] = mig
+            _save_user_settings(cfg)
+        except Exception as e:
+            logger.warning("Failed to persist migration setting %s to user settings: %s", field_name, e)
+
     @Property(str, notify=migrationSettingsChanged)
     def backupMode(self) -> str:
         """Returns the configured Path 1 backup format mode ('worktree', 'mirror', or 'both')."""
-        cfg = _load_user_settings()
-        mig = cfg.get("migration") if isinstance(cfg.get("migration"), dict) else {}
-        mode = str(mig.get("backup_mode") or cfg.get("backup_mode") or "both").lower()
+        raw = self._get_migration_setting("backup_mode", "both")
+        mode = str(raw or "both").strip().lower()
         return mode if mode in ("worktree", "mirror", "both") else "both"
 
     @backupMode.setter
@@ -9409,28 +9509,22 @@ class DevOpsBackend(QObject):
         clean_mode = str(value or "both").strip().lower()
         if clean_mode not in ("worktree", "mirror", "both"):
             clean_mode = "both"
-        cfg = _load_user_settings()
-        mig = dict(cfg.get("migration") or {})
-        mig["backup_mode"] = clean_mode
-        cfg["migration"] = mig
-        _save_user_settings(cfg)
+        self._set_migration_setting("backup_mode", clean_mode)
         self.migrationSettingsChanged.emit()
 
     @Property(str, notify=migrationSettingsChanged)
     def backupTargetDir(self) -> str:
         """Returns the configured local backup target directory for Path 1."""
-        cfg = _load_user_settings()
-        mig = cfg.get("migration") if isinstance(cfg.get("migration"), dict) else {}
-        return str(mig.get("backup_target_dir") or cfg.get("backup_target_dir") or os.path.join(self.reportsDir, "backup"))
+        raw = self._get_migration_setting("backup_target_dir", "")
+        clean = str(raw or "").strip()
+        if clean:
+            return clean
+        return os.path.join(self.reportsDir, "backup")
 
     @backupTargetDir.setter
     def backupTargetDir(self, value: str):
         clean_dir = str(value or "").strip()
-        cfg = _load_user_settings()
-        mig = dict(cfg.get("migration") or {})
-        mig["backup_target_dir"] = clean_dir
-        cfg["migration"] = mig
-        _save_user_settings(cfg)
+        self._set_migration_setting("backup_target_dir", clean_dir)
         if clean_dir:
             try:
                 self.configureGitSafeDirectory(clean_dir)
@@ -9469,15 +9563,8 @@ class DevOpsBackend(QObject):
         Returns the configured per-step Git timeout in minutes for repository backup/sync.
         `0` means unlimited (no timeout). Defaults to `60` minutes.
         """
-        cfg = _load_user_settings()
-        mig = cfg.get("migration") if isinstance(cfg.get("migration"), dict) else {}
-        raw_val = mig.get("git_timeout_minutes")
-        if raw_val is None and getattr(self, "_cache_db", None):
-            try:
-                raw_val = self._cache_db.get_config("BACKUP_GIT_TIMEOUT_MINUTES")
-            except Exception:
-                raw_val = None
-        if raw_val is None:
+        raw_val = self._get_migration_setting("git_timeout_minutes", None)
+        if raw_val is None or str(raw_val).strip() == "":
             return 60
         try:
             val = int(raw_val)
@@ -9495,16 +9582,7 @@ class DevOpsBackend(QObject):
             val = max(0, int(minutes))
         except (ValueError, TypeError):
             val = 60
-        cfg = _load_user_settings()
-        mig = dict(cfg.get("migration") or {})
-        mig["git_timeout_minutes"] = val
-        cfg["migration"] = mig
-        _save_user_settings(cfg)
-        if getattr(self, "_cache_db", None):
-            try:
-                self._cache_db.set_config("BACKUP_GIT_TIMEOUT_MINUTES", str(val))
-            except Exception:
-                pass
+        self._set_migration_setting("git_timeout_minutes", val)
         self.migrationSettingsChanged.emit()
 
     @Slot(result="QVariantList")
@@ -9845,57 +9923,47 @@ class DevOpsBackend(QObject):
     @Property(str, notify=migrationSettingsChanged)
     def forgejoUrl(self) -> str:
         """Returns the configured local Forgejo server URL for Path 2 standby."""
-        cfg = _load_user_settings()
-        mig = cfg.get("migration") if isinstance(cfg.get("migration"), dict) else {}
-        return str(mig.get("forgejo_url") or cfg.get("forgejo_url") or "")
+        raw = self._get_migration_setting("forgejo_url", "")
+        return str(raw or "").strip().rstrip("/")
 
     @forgejoUrl.setter
     def forgejoUrl(self, value: str):
-        cfg = _load_user_settings()
-        mig = dict(cfg.get("migration") or {})
-        mig["forgejo_url"] = str(value or "").strip().rstrip("/")
-        cfg["migration"] = mig
-        _save_user_settings(cfg)
+        clean_url = str(value or "").strip().rstrip("/")
+        self._set_migration_setting("forgejo_url", clean_url)
         self.migrationSettingsChanged.emit()
 
     @Property(str, notify=migrationSettingsChanged)
     def forgejoToken(self) -> str:
         """Returns the configured Forgejo API token for Path 2 standby."""
-        cfg = _load_user_settings()
-        mig = cfg.get("migration") if isinstance(cfg.get("migration"), dict) else {}
-        return str(mig.get("forgejo_token") or cfg.get("forgejo_token") or "")
+        raw = self._get_migration_setting("forgejo_token", "")
+        return str(raw or "").strip()
 
     @forgejoToken.setter
     def forgejoToken(self, value: str):
-        cfg = _load_user_settings()
-        mig = dict(cfg.get("migration") or {})
-        mig["forgejo_token"] = str(value or "").strip()
-        cfg["migration"] = mig
-        _save_user_settings(cfg)
+        clean_token = str(value or "").strip()
+        self._set_migration_setting("forgejo_token", clean_token)
         self.migrationSettingsChanged.emit()
 
     @Property(str, notify=migrationSettingsChanged)
     def forgejoOrg(self) -> str:
         """Returns the target Forgejo Organization name (defaults to selected project)."""
-        cfg = _load_user_settings()
-        mig = cfg.get("migration") if isinstance(cfg.get("migration"), dict) else {}
-        return str(mig.get("forgejo_org") or cfg.get("forgejo_org") or self.selectedProject or "")
+        raw = self._get_migration_setting("forgejo_org", "")
+        clean = str(raw or "").strip()
+        if clean:
+            return clean
+        return str(self.selectedProject or "").strip()
 
     @forgejoOrg.setter
     def forgejoOrg(self, value: str):
-        cfg = _load_user_settings()
-        mig = dict(cfg.get("migration") or {})
-        mig["forgejo_org"] = str(value or "").strip()
-        cfg["migration"] = mig
-        _save_user_settings(cfg)
+        clean_org = str(value or "").strip()
+        self._set_migration_setting("forgejo_org", clean_org)
         self.migrationSettingsChanged.emit()
 
     @Property(str, notify=migrationSettingsChanged)
     def forgejoStrategy(self) -> str:
         """Returns the configured Forgejo standby strategy ('push' or 'pull_mirror')."""
-        cfg = _load_user_settings()
-        mig = cfg.get("migration") if isinstance(cfg.get("migration"), dict) else {}
-        s = str(mig.get("forgejo_strategy") or "push").strip().lower()
+        raw = self._get_migration_setting("forgejo_strategy", "push")
+        s = str(raw or "push").strip().lower()
         return s if s in ("push", "pull_mirror") else "push"
 
     @forgejoStrategy.setter
@@ -9903,27 +9971,22 @@ class DevOpsBackend(QObject):
         clean_s = str(value or "push").strip().lower()
         if clean_s not in ("push", "pull_mirror"):
             clean_s = "push"
-        cfg = _load_user_settings()
-        mig = dict(cfg.get("migration") or {})
-        mig["forgejo_strategy"] = clean_s
-        cfg["migration"] = mig
-        _save_user_settings(cfg)
+        self._set_migration_setting("forgejo_strategy", clean_s)
         self.migrationSettingsChanged.emit()
 
     @Property(bool, notify=migrationSettingsChanged)
     def autoStandbySync(self) -> bool:
         """Returns whether incremental local backup / Forgejo sync runs automatically after scheduled sync."""
-        cfg = _load_user_settings()
-        mig = cfg.get("migration") if isinstance(cfg.get("migration"), dict) else {}
-        return bool(mig.get("auto_standby_sync", False))
+        raw = self._get_migration_setting("auto_standby_sync", False)
+        if isinstance(raw, bool):
+            return raw
+        if isinstance(raw, (int, float)):
+            return bool(raw)
+        return str(raw or "").strip().lower() in ("true", "1", "yes", "on")
 
     @autoStandbySync.setter
     def autoStandbySync(self, value: bool):
-        cfg = _load_user_settings()
-        mig = dict(cfg.get("migration") or {})
-        mig["auto_standby_sync"] = bool(value)
-        cfg["migration"] = mig
-        _save_user_settings(cfg)
+        self._set_migration_setting("auto_standby_sync", bool(value))
         self.migrationSettingsChanged.emit()
 
     @Slot(str, str, result="QVariantMap")
