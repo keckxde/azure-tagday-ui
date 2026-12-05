@@ -238,7 +238,12 @@ class DevOpsBackend(QObject):
         if not self._team_motivation_score_config or not isinstance(self._team_motivation_score_config, dict):
             self._team_motivation_score_config = team_motivation.get_default_score_config()
         self._custom_deadline_field = _load_user_settings().get("custom_deadline_field", "") or utils.get_configured_deadline_field()
-        self._reports_dir = user_cfg.get("reports_dir", "")
+        reports_by_proj = user_cfg.get("reports_dir_by_project") if isinstance(user_cfg.get("reports_dir_by_project"), dict) else {}
+        self._reports_dir = (
+            os.path.normpath(str(user_cfg.get("reports_dir", "")).strip())
+            if (not reports_by_proj and str(user_cfg.get("reports_dir", "") or "").strip())
+            else ""
+        )
         if self._reports_dir:
             devops_helper.BASE_FOLDER = self._reports_dir
         self._info_handler = None
@@ -423,8 +428,9 @@ class DevOpsBackend(QObject):
             cfg = self._prune_missing_database_references()
             if cfg.get("custom_deadline_field"):
                 self._custom_deadline_field = cfg["custom_deadline_field"]
-            if cfg.get("reports_dir"):
-                self._reports_dir = cfg["reports_dir"]
+            cfg_reports_by_proj = cfg.get("reports_dir_by_project") if isinstance(cfg.get("reports_dir_by_project"), dict) else {}
+            if not cfg_reports_by_proj and cfg.get("reports_dir"):
+                self._reports_dir = os.path.normpath(str(cfg["reports_dir"]).strip())
                 devops_helper.BASE_FOLDER = self._reports_dir
             custom_db = cfg.get("db_path")
             if custom_db and os.path.exists(custom_db):
@@ -489,6 +495,44 @@ class DevOpsBackend(QObject):
             data = self._compute_all_cache_data()
             self._apply_computed_cache_data(data)
 
+    def _resolve_project_reports_dir(self, db_cfg=None) -> str:
+        """
+        Resolves the target reports directory with per-project isolation:
+        1. Active project SQLite DB `project_config` (`REPORTS_DIR`, `reports_dir`, `BASE_FOLDER`, `base_folder`)
+        2. `user_settings["reports_dir_by_project"][proj_key]`
+        3. Legacy global `user_settings["reports_dir"]` ONLY when `reports_dir_by_project` is absent/empty
+        4. Empty string `""` (meaning default `utils.get_reports_dir()`).
+        """
+        cfg_map = db_cfg if isinstance(db_cfg, dict) else None
+        if cfg_map is None and getattr(self, "_cache_db", None) is not None:
+            try:
+                cfg_map = self._cache_db.get_all_config() or {}
+            except Exception:
+                cfg_map = {}
+        cfg_map = cfg_map or {}
+
+        if "REPORTS_DIR" in cfg_map:
+            return str(cfg_map["REPORTS_DIR"] or "").strip()
+        if "reports_dir" in cfg_map:
+            return str(cfg_map["reports_dir"] or "").strip()
+        if cfg_map.get("BASE_FOLDER") or cfg_map.get("base_folder"):
+            return str(cfg_map.get("BASE_FOLDER") or cfg_map.get("base_folder") or "").strip()
+
+        user_cfg = _load_user_settings() or {}
+        reports_by_proj = (
+            user_cfg.get("reports_dir_by_project")
+            if isinstance(user_cfg.get("reports_dir_by_project"), dict)
+            else {}
+        )
+        proj_key = self._get_migration_project_key()
+        if proj_key and proj_key in reports_by_proj and reports_by_proj[proj_key] is not None:
+            return str(reports_by_proj[proj_key] or "").strip()
+
+        if not reports_by_proj:
+            return str(user_cfg.get("reports_dir") or "").strip()
+
+        return ""
+
     def _load_project_config_from_db(self, cache_db):
         """Loads and applies configuration keys stored in the database's project_config table."""
         if not cache_db:
@@ -513,6 +557,14 @@ class DevOpsBackend(QObject):
                             self._project_id = r_row["project_id"]
                             self._selected_project = ""
                             self._stats["project_name"] = r_row["project_id"]
+
+                devops_helper.TAGDAY_FILE_MD = os.getenv("TAGDAY_FILE_MD") or "TAGDAY.md"
+                devops_helper.REVISION_FILE_MD = os.getenv("REVISION_FILE_MD") or "REVISION.md"
+                devops_helper.BUILD_ARTIFACTS_MD = os.getenv("BUILD_ARTIFACTS_MD") or "BUILD_ARTIFACTS.md"
+                devops_helper.BUILD_ARTIFACTS_CSV = os.getenv("BUILD_ARTIFACTS_CSV") or "BUILD_ARTIFACTS.csv"
+                resolved_reports_dir = self._resolve_project_reports_dir(db_cfg={})
+                self._reports_dir = os.path.normpath(resolved_reports_dir) if resolved_reports_dir else ""
+                devops_helper.BASE_FOLDER = self._reports_dir if self._reports_dir else utils.get_reports_dir()
                 return
 
             if db_cfg.get("AZURE_BASE_URL"):
@@ -561,17 +613,13 @@ class DevOpsBackend(QObject):
                 devops_helper.IGNORE_REPOS = db_cfg["IGNORE_REPOS"]
             if "FILTER_REPOS" in db_cfg:
                 devops_helper.FILTER_REPOS = db_cfg["FILTER_REPOS"]
-            if "TAGDAY_FILE_MD" in db_cfg:
-                devops_helper.TAGDAY_FILE_MD = db_cfg["TAGDAY_FILE_MD"]
-            if "REVISION_FILE_MD" in db_cfg:
-                devops_helper.REVISION_FILE_MD = db_cfg["REVISION_FILE_MD"]
-            if "BUILD_ARTIFACTS_MD" in db_cfg:
-                devops_helper.BUILD_ARTIFACTS_MD = db_cfg["BUILD_ARTIFACTS_MD"]
-            if "BUILD_ARTIFACTS_CSV" in db_cfg:
-                devops_helper.BUILD_ARTIFACTS_CSV = db_cfg["BUILD_ARTIFACTS_CSV"]
-            if db_cfg.get("REPORTS_DIR") or db_cfg.get("reports_dir") or db_cfg.get("BASE_FOLDER") or db_cfg.get("base_folder"):
-                self._reports_dir = db_cfg.get("REPORTS_DIR") or db_cfg.get("reports_dir") or db_cfg.get("BASE_FOLDER") or db_cfg.get("base_folder")
-                devops_helper.BASE_FOLDER = self._reports_dir
+            devops_helper.TAGDAY_FILE_MD = (db_cfg.get("TAGDAY_FILE_MD") or "").strip() or os.getenv("TAGDAY_FILE_MD") or "TAGDAY.md"
+            devops_helper.REVISION_FILE_MD = (db_cfg.get("REVISION_FILE_MD") or "").strip() or os.getenv("REVISION_FILE_MD") or "REVISION.md"
+            devops_helper.BUILD_ARTIFACTS_MD = (db_cfg.get("BUILD_ARTIFACTS_MD") or "").strip() or os.getenv("BUILD_ARTIFACTS_MD") or "BUILD_ARTIFACTS.md"
+            devops_helper.BUILD_ARTIFACTS_CSV = (db_cfg.get("BUILD_ARTIFACTS_CSV") or "").strip() or os.getenv("BUILD_ARTIFACTS_CSV") or "BUILD_ARTIFACTS.csv"
+            resolved_reports_dir = self._resolve_project_reports_dir(db_cfg=db_cfg or {})
+            self._reports_dir = os.path.normpath(resolved_reports_dir) if resolved_reports_dir else ""
+            devops_helper.BASE_FOLDER = self._reports_dir if self._reports_dir else utils.get_reports_dir()
             if "RECENT_DELAY" in db_cfg:
                 try:
                     devops_helper.RECENT_DELAY = int(db_cfg["RECENT_DELAY"])
@@ -603,6 +651,11 @@ class DevOpsBackend(QObject):
         except Exception as e:
             logger.warning(f"Error reading project config from database: {e}")
         finally:
+            if hasattr(self, "reportsDirChanged"):
+                try:
+                    self.reportsDirChanged.emit()
+                except Exception:
+                    pass
             if hasattr(self, "migrationSettingsChanged"):
                 try:
                     self.migrationSettingsChanged.emit()
@@ -3575,22 +3628,30 @@ class DevOpsBackend(QObject):
 
     @Slot(str)
     def setReportsDir(self, path):
-        """Sets the configured target directory for reports and persists it."""
+        """Sets the configured target directory for reports and persists it per project."""
         clean_path = (path or "").strip()
         if clean_path:
             clean_path = os.path.normpath(clean_path)
-        self._reports_dir = clean_path
-        devops_helper.BASE_FOLDER = clean_path if clean_path else os.getcwd()
-
-        cfg = _load_user_settings()
-        cfg["reports_dir"] = clean_path
-        _save_user_settings(cfg)
 
         if self._cache_db:
             try:
                 self._cache_db.set_config("REPORTS_DIR", clean_path)
+                self._cache_db.set_config("reports_dir", clean_path)
             except Exception as e:
                 logger.warning(f"Could not persist REPORTS_DIR to SQLite project_config: {e}")
+
+        cfg = _load_user_settings() or {}
+        proj_key = self._get_migration_project_key()
+        if proj_key:
+            by_proj = dict(cfg.get("reports_dir_by_project") or {}) if isinstance(cfg.get("reports_dir_by_project"), dict) else {}
+            by_proj[proj_key] = clean_path
+            cfg["reports_dir_by_project"] = by_proj
+        else:
+            cfg["reports_dir"] = clean_path
+        _save_user_settings(cfg)
+
+        self._reports_dir = clean_path
+        devops_helper.BASE_FOLDER = clean_path if clean_path else utils.get_reports_dir()
 
         self.reportsDirChanged.emit()
         self.settingsChanged.emit()
@@ -6460,6 +6521,10 @@ class DevOpsBackend(QObject):
             self._db_path = abs_path
             self._cache_db = AzureDevOpsCache(abs_path)
             self._stats["db_path"] = abs_path
+            self._selected_project = ""
+            self._project_id = ""
+            self._stats["project_name"] = ""
+            devops_helper.AZURE_PROJECT_ID = ""
             self._invalidate_all_db_property_caches()
 
             # Load project configuration stored in the database if available
@@ -6493,7 +6558,12 @@ class DevOpsBackend(QObject):
             cfg["recent_databases"] = recent_dbs[:10]
             _save_user_settings(cfg)
 
+            resolved_reports_dir = self._resolve_project_reports_dir()
+            self._reports_dir = os.path.normpath(resolved_reports_dir) if resolved_reports_dir else ""
+            devops_helper.BASE_FOLDER = self._reports_dir if self._reports_dir else utils.get_reports_dir()
+
             self.startup_load_async()
+            self.reportsDirChanged.emit()
             self.settingsChanged.emit()
             self.migrationSettingsChanged.emit()
             self.statsChanged.emit()

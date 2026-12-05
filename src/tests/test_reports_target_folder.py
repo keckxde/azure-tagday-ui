@@ -182,6 +182,173 @@ class TestReportsTargetFolder(unittest.TestCase):
             self.assertTrue(os.path.exists(res["md_path"]))
             self.assertTrue(os.path.exists(res["csv_path"]))
 
+    def test_reports_dir_persisted_and_restored_per_project(self):
+        """
+        Verifies per-project persistence and restoration of reportsDir / REPORTS_DIR /
+        revisionFilePath / tagdayFilePath across SQLite project_config,
+        user_settings["reports_dir_by_project"], DevOpsBackend.switch_database,
+        and SettingsReportsTab.qml compilation.
+        """
+        import copy
+        from unittest.mock import patch
+        from PySide6.QtGui import QGuiApplication
+        from PySide6.QtQml import QQmlApplicationEngine, QQmlComponent
+        from PySide6.QtCore import QUrl
+        import gui.backend as backend_mod
+        import gui.services.settings_service as settings_svc
+        from gui.backend import DevOpsBackend
+
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        _app = QGuiApplication.instance() or QGuiApplication([])
+
+        orig_project_id = devops_helper.AZURE_PROJECT_ID
+        orig_tagday_md = devops_helper.TAGDAY_FILE_MD
+        orig_revision_md = devops_helper.REVISION_FILE_MD
+        orig_artifacts_md = devops_helper.BUILD_ARTIFACTS_MD
+        orig_artifacts_csv = devops_helper.BUILD_ARTIFACTS_CSV
+        os.environ.pop("REPORTS_DIR", None)
+        os.environ.pop("BASE_FOLDER", None)
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            db_a_path = os.path.join(tmp_dir, "tfs_cache_ProjectA.db")
+            db_b_path = os.path.join(tmp_dir, "tfs_cache_ProjectB.db")
+            reports_a = os.path.join(tmp_dir, "reports_project_a")
+            reports_b = os.path.join(tmp_dir, "reports_project_b")
+
+            db_a = AzureDevOpsCache(db_a_path)
+            db_b = AzureDevOpsCache(db_b_path)
+            with db_a._connection() as conn:
+                conn.execute(
+                    "INSERT INTO projects (id, name, last_synced_at) VALUES (?, ?, ?)",
+                    ("id-a", "ProjectA", "2026-12-05T08:00:00"),
+                )
+            with db_b._connection() as conn:
+                conn.execute(
+                    "INSERT INTO projects (id, name, last_synced_at) VALUES (?, ?, ?)",
+                    ("id-b", "ProjectB", "2026-12-05T08:00:00"),
+                )
+            db_a.set_config("AZURE_PROJECT_ID", "ProjectA")
+            db_a.set_config("PROJECT_NAME", "ProjectA")
+            db_a.set_config("TAGDAY_FILE_MD", "TAGDAY_A.md")
+            db_a.set_config("REVISION_FILE_MD", "REVISION_A.md")
+            db_b.set_config("AZURE_PROJECT_ID", "ProjectB")
+            db_b.set_config("PROJECT_NAME", "ProjectB")
+
+            store = {"db_path": db_a_path}
+
+            def _fake_load():
+                return copy.deepcopy(store)
+
+            def _fake_save(cfg):
+                store.clear()
+                store.update(copy.deepcopy(cfg))
+
+            backend = None
+            try:
+                with patch.object(backend_mod, "_load_user_settings", side_effect=_fake_load), \
+                     patch.object(backend_mod, "_save_user_settings", side_effect=_fake_save), \
+                     patch.object(settings_svc, "load_user_settings", side_effect=_fake_load), \
+                     patch.object(settings_svc, "save_user_settings", side_effect=_fake_save), \
+                     patch.object(utils, "_load_active_user_settings", side_effect=_fake_load), \
+                     patch.object(DevOpsBackend, "startup_load_async", return_value=None):
+
+                    backend = DevOpsBackend()
+                    if hasattr(backend, "_auto_sync_timer") and backend._auto_sync_timer:
+                        backend._auto_sync_timer.stop()
+
+                    reports_signals = []
+                    backend.reportsDirChanged.connect(lambda: reports_signals.append(True))
+
+                    # 1. Switch to Project A and set reportsDir -> persisted per-project, NOT globally
+                    self.assertTrue(backend.switch_database(db_a_path))
+                    self.assertEqual(backend.selectedProject, "ProjectA")
+
+                    reports_signals.clear()
+                    backend.setReportsDir(reports_a)
+                    self.assertGreaterEqual(len(reports_signals), 1)
+                    self.assertEqual(backend.reportsDir, os.path.normpath(reports_a))
+                    self.assertEqual(backend.effectiveReportsDir, os.path.normpath(reports_a))
+                    self.assertEqual(db_a.get_config("REPORTS_DIR"), os.path.normpath(reports_a))
+                    self.assertEqual(
+                        store.get("reports_dir_by_project", {}).get("ProjectA"),
+                        os.path.normpath(reports_a),
+                    )
+                    self.assertNotIn("reports_dir", store)
+
+                    # 2. Switch to Project B (fresh DB) -> resets to defaults, NO leakage from Project A
+                    reports_signals.clear()
+                    self.assertTrue(backend.switch_database(db_b_path))
+                    self.assertGreaterEqual(len(reports_signals), 1)
+                    self.assertEqual(backend.selectedProject, "ProjectB")
+                    default_reports = utils.get_reports_dir()
+                    self.assertEqual(backend.reportsDir, "")
+                    self.assertEqual(backend.effectiveReportsDir, default_reports)
+                    self.assertEqual(backend.revisionFilePath, os.path.join(default_reports, "REVISION.md"))
+                    self.assertEqual(backend.tagdayFilePath, os.path.join(default_reports, "TAGDAY.md"))
+                    self.assertEqual(devops_helper.BASE_FOLDER, default_reports)
+
+                    # 3. Set distinct reportsDir on Project B -> persisted independently
+                    backend.setReportsDir(reports_b)
+                    self.assertEqual(backend.reportsDir, os.path.normpath(reports_b))
+                    self.assertEqual(db_b.get_config("REPORTS_DIR"), os.path.normpath(reports_b))
+                    self.assertEqual(
+                        store.get("reports_dir_by_project", {}).get("ProjectB"),
+                        os.path.normpath(reports_b),
+                    )
+                    self.assertEqual(
+                        store.get("reports_dir_by_project", {}).get("ProjectA"),
+                        os.path.normpath(reports_a),
+                    )
+
+                    # 4. Switch back to Project A -> restores Project A's exact paths and BASE_FOLDER
+                    reports_signals.clear()
+                    self.assertTrue(backend.switch_database(db_a_path))
+                    self.assertGreaterEqual(len(reports_signals), 1)
+                    self.assertEqual(backend.reportsDir, os.path.normpath(reports_a))
+                    self.assertEqual(backend.effectiveReportsDir, os.path.normpath(reports_a))
+                    self.assertEqual(
+                        backend.revisionFilePath,
+                        os.path.join(os.path.normpath(reports_a), "REVISION_A.md"),
+                    )
+                    self.assertEqual(
+                        backend.tagdayFilePath,
+                        os.path.join(os.path.normpath(reports_a), "TAGDAY_A.md"),
+                    )
+                    self.assertEqual(devops_helper.BASE_FOLDER, os.path.normpath(reports_a))
+
+                    # 5. Reset Project A -> empty REPORTS_DIR persisted for Project A without affecting Project B
+                    backend.setReportsDir("")
+                    self.assertEqual(backend.reportsDir, "")
+                    self.assertEqual(db_a.get_config("REPORTS_DIR"), "")
+                    self.assertEqual(store.get("reports_dir_by_project", {}).get("ProjectA"), "")
+                    self.assertEqual(db_b.get_config("REPORTS_DIR"), os.path.normpath(reports_b))
+                    self.assertEqual(
+                        store.get("reports_dir_by_project", {}).get("ProjectB"),
+                        os.path.normpath(reports_b),
+                    )
+                    self.assertEqual(backend.effectiveReportsDir, utils.get_reports_dir())
+
+                    # Switching back to Project B confirms Project B still retains its custom folder
+                    self.assertTrue(backend.switch_database(db_b_path))
+                    self.assertEqual(backend.reportsDir, os.path.normpath(reports_b))
+
+                # 6. Verify SettingsReportsTab.qml compiles with zero QML errors
+                engine = QQmlApplicationEngine()
+                reports_qml = os.path.join(src_dir, "gui", "qml", "views", "settings", "SettingsReportsTab.qml")
+                comp = QQmlComponent(engine, QUrl.fromLocalFile(reports_qml))
+                self.assertFalse(
+                    comp.isError(),
+                    f"SettingsReportsTab.qml errors: {[e.toString() for e in comp.errors()]}",
+                )
+            finally:
+                if backend is not None and hasattr(backend, "_auto_sync_timer") and backend._auto_sync_timer:
+                    backend._auto_sync_timer.stop()
+                devops_helper.AZURE_PROJECT_ID = orig_project_id
+                devops_helper.TAGDAY_FILE_MD = orig_tagday_md
+                devops_helper.REVISION_FILE_MD = orig_revision_md
+                devops_helper.BUILD_ARTIFACTS_MD = orig_artifacts_md
+                devops_helper.BUILD_ARTIFACTS_CSV = orig_artifacts_csv
+
 
 if __name__ == "__main__":
     unittest.main()
