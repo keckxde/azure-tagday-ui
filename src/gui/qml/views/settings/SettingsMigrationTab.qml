@@ -15,6 +15,8 @@ ColumnLayout {
     property string forgejoConnStatusText: ""
     property bool forgejoConnSuccess: false
     property bool showForgejoToken: false
+    property var worktreeScanResult: null
+    property var modifiedWorktreesByName: ({})
 
     readonly property var filteredMigrationStatusEntries: {
         var list = migrationStatusEntries || [];
@@ -40,8 +42,16 @@ ColumnLayout {
 
     function syncMigrationInputsFromBackend() {
         if (!backend) return;
+        var targetDir = backend.backupTargetDir || "";
+        if (worktreeScanResult && worktreeScanResult.target_dir) {
+            var normScan = String(worktreeScanResult.target_dir || "").replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+            var normTarget = String(targetDir).replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+            if (normTarget !== "" && normScan !== normTarget) {
+                worktreeScanResult = null;
+                modifiedWorktreesByName = ({});
+            }
+        }
         if (!backupDirInput.activeFocus) {
-            var targetDir = backend.backupTargetDir || "";
             if (backupDirInput.text !== targetDir) {
                 backupDirInput.text = targetDir;
             }
@@ -176,6 +186,31 @@ ColumnLayout {
                 } else {
                     root.bannerMsg = "⚠️ Forgejo Sync finished with " + fail + " error(s) and " + ok + " succeeded.";
                     root.bannerType = "error";
+                }
+            }
+        }
+
+        function onWorktreeScanCompleted(res) {
+            migrationTabRoot.worktreeScanResult = res || null;
+            var map = {};
+            if (res && res.modified_repositories) {
+                for (var i = 0; i < res.modified_repositories.length; i++) {
+                    var entry = res.modified_repositories[i];
+                    if (entry && entry.repo_name) {
+                        map[entry.repo_name] = entry;
+                    }
+                }
+            }
+            migrationTabRoot.modifiedWorktreesByName = map;
+            if (res) {
+                var modCount = res.modified_count || 0;
+                var totalScanned = res.total_scanned || 0;
+                if (modCount > 0) {
+                    root.bannerMsg = "⚠️ " + modCount + " modified worktree repository/repositories detected (" + totalScanned + " scanned) — open in VSCode or Explorer to review, commit & push manually.";
+                    root.bannerType = "info";
+                } else {
+                    root.bannerMsg = "✅ All " + totalScanned + " worktree repositories are clean — no uncommitted changes or unpushed commits.";
+                    root.bannerType = "success";
                 }
             }
         }
@@ -655,6 +690,260 @@ ColumnLayout {
                     elide: Text.ElideRight
                 }
             }
+
+            // Worktree Modification Check Row (read-only scan; suggests opening VSCode/Explorer)
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 10
+
+                Button {
+                    text: (backend && backend.isScanningWorktrees) ? "⏳ Scanning..." : "🔍 Check Modified Worktrees"
+                    enabled: backend ? !backend.isScanningWorktrees : false
+                    font.pixelSize: 12
+                    font.weight: Font.DemiBold
+                    ToolTip.visible: hovered
+                    ToolTip.text: "Scannt alle lokalen Worktrees unter <Target Folder>/worktrees auf uncommittete Änderungen oder ungesendete Commits (ohne automatischen Push)."
+                    contentItem: Text {
+                        text: parent.text; font: parent.font
+                        color: parent.enabled ? "#f0883e" : "#8b949e"
+                        horizontalAlignment: Text.AlignHCenter; verticalAlignment: Text.AlignVCenter
+                    }
+                    background: Rectangle {
+                        implicitHeight: 34; implicitWidth: 215; radius: 6
+                        color: parent.hovered && parent.enabled ? "#3d2800" : "#261b08"
+                        border.color: parent.enabled ? "#d29922" : "#30363d"; border.width: 1
+                    }
+                    onClicked: {
+                        if (backend) {
+                            backend.backupTargetDir = backupDirInput.text;
+                            backend.scanWorktreeModificationsAsync(backupDirInput.text);
+                        }
+                    }
+                }
+
+                Text {
+                    text: "Prüft lokale Worktree-Klone auf uncommittete Änderungen oder unpushed Commits — Push erfolgt bewusst manuell über VSCode oder Explorer."
+                    font.family: "Segoe UI, sans-serif"
+                    font.pixelSize: 11
+                    color: "#8b949e"
+                    wrapMode: Text.WordWrap
+                    Layout.fillWidth: true
+                }
+            }
+        }
+    }
+
+    // =========================================================================
+    // 2b. WORKTREE MODIFICATION SCAN RESULTS CARD
+    // =========================================================================
+    Rectangle {
+        Layout.fillWidth: true
+        visible: migrationTabRoot.worktreeScanResult !== null
+        implicitHeight: worktreeScanCol.implicitHeight + 32
+        color: (migrationTabRoot.worktreeScanResult && (migrationTabRoot.worktreeScanResult.modified_count || 0) > 0) ? "#1f1912" : "#122117"
+        radius: 8
+        border.color: (migrationTabRoot.worktreeScanResult && (migrationTabRoot.worktreeScanResult.modified_count || 0) > 0) ? "#d29922" : "#238636"
+        border.width: 1
+
+        ColumnLayout {
+            id: worktreeScanCol
+            anchors.fill: parent
+            anchors.margins: 16
+            spacing: 10
+
+            // Clean banner when modified_count === 0
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 8
+                visible: migrationTabRoot.worktreeScanResult !== null && (migrationTabRoot.worktreeScanResult.modified_count || 0) === 0
+
+                Text {
+                    text: "✅ All " + (migrationTabRoot.worktreeScanResult ? (migrationTabRoot.worktreeScanResult.total_scanned || 0) : 0) + " worktree repositories are clean — no uncommitted changes or unpushed commits."
+                    font.family: "Segoe UI, sans-serif"
+                    font.pixelSize: 12
+                    font.weight: Font.DemiBold
+                    color: "#3fb950"
+                    wrapMode: Text.WordWrap
+                    Layout.fillWidth: true
+                }
+            }
+
+            // Modified repositories warning header + list when modified_count > 0
+            ColumnLayout {
+                Layout.fillWidth: true
+                spacing: 10
+                visible: migrationTabRoot.worktreeScanResult !== null && (migrationTabRoot.worktreeScanResult.modified_count || 0) > 0
+
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 8
+
+                    Text {
+                        text: "⚠️ " + (migrationTabRoot.worktreeScanResult ? (migrationTabRoot.worktreeScanResult.modified_count || 0) : 0) + " modified worktree repository/repositories detected — open in VSCode or Explorer to review, commit & push manually"
+                        font.family: "Segoe UI, sans-serif"
+                        font.pixelSize: 13
+                        font.weight: Font.Bold
+                        color: "#f0883e"
+                        wrapMode: Text.WordWrap
+                        Layout.fillWidth: true
+                    }
+                }
+
+                Repeater {
+                    model: migrationTabRoot.worktreeScanResult ? (migrationTabRoot.worktreeScanResult.modified_repositories || []) : []
+
+                    Rectangle {
+                        Layout.fillWidth: true
+                        implicitHeight: modRepoRow.implicitHeight + 16
+                        radius: 6
+                        color: "#0d1117"
+                        border.color: "#5a3e1b"
+                        border.width: 1
+
+                        RowLayout {
+                            id: modRepoRow
+                            anchors.fill: parent
+                            anchors.margins: 8
+                            anchors.leftMargin: 12
+                            anchors.rightMargin: 12
+                            spacing: 10
+
+                            Text {
+                                text: modelData.repo_name || ""
+                                font.family: "Segoe UI, sans-serif"
+                                font.pixelSize: 12
+                                font.weight: Font.Bold
+                                color: "#f0f6fc"
+                                Layout.preferredWidth: 180
+                                elide: Text.ElideRight
+                            }
+
+                            Rectangle {
+                                visible: !!(modelData.branch && modelData.branch !== "")
+                                implicitHeight: 20
+                                implicitWidth: wtBranchTxt.implicitWidth + 12
+                                radius: 10
+                                color: "#16243b"
+                                border.color: "#388bfd"
+                                border.width: 1
+                                Text {
+                                    id: wtBranchTxt
+                                    anchors.centerIn: parent
+                                    text: modelData.branch || ""
+                                    font.family: "Consolas, monospace"
+                                    font.pixelSize: 10
+                                    font.weight: Font.Bold
+                                    color: "#58a6ff"
+                                }
+                            }
+
+                            Rectangle {
+                                visible: !!modelData.has_uncommitted_changes
+                                implicitHeight: 20
+                                implicitWidth: wtChangedTxt.implicitWidth + 12
+                                radius: 10
+                                color: "#3d2800"
+                                border.color: "#d29922"
+                                border.width: 1
+                                Text {
+                                    id: wtChangedTxt
+                                    anchors.centerIn: parent
+                                    text: "✏️ " + (modelData.changed_files_count || 0) + " changed"
+                                    font.pixelSize: 10
+                                    font.weight: Font.Bold
+                                    color: "#f0883e"
+                                }
+                            }
+
+                            Rectangle {
+                                visible: !!modelData.has_unpushed_commits
+                                implicitHeight: 20
+                                implicitWidth: wtAheadTxt.implicitWidth + 12
+                                radius: 10
+                                color: "#2b1d3d"
+                                border.color: "#a371f7"
+                                border.width: 1
+                                Text {
+                                    id: wtAheadTxt
+                                    anchors.centerIn: parent
+                                    text: "⬆️ " + (modelData.ahead_count || 0) + " unpushed"
+                                    font.pixelSize: 10
+                                    font.weight: Font.Bold
+                                    color: "#d2a8ff"
+                                }
+                            }
+
+                            Item {
+                                Layout.fillWidth: true
+                                implicitHeight: wtHintTxt.implicitHeight
+
+                                Text {
+                                    id: wtHintTxt
+                                    anchors.fill: parent
+                                    text: modelData.hint || ""
+                                    font.family: "Segoe UI, sans-serif"
+                                    font.pixelSize: 11
+                                    color: "#c9d1d9"
+                                    elide: Text.ElideRight
+                                    verticalAlignment: Text.AlignVCenter
+                                }
+
+                                MouseArea {
+                                    id: wtHintMouse
+                                    anchors.fill: parent
+                                    hoverEnabled: true
+                                    ToolTip.visible: containsMouse && !!(modelData.changed_files_preview && modelData.changed_files_preview.length > 0)
+                                    ToolTip.text: (modelData.changed_files_preview || []).join("\n")
+                                }
+                            }
+
+                            Button {
+                                text: "💻 VSCode"
+                                font.pixelSize: 11
+                                font.weight: Font.DemiBold
+                                ToolTip.visible: hovered
+                                ToolTip.text: "Worktree in Visual Studio Code öffnen: " + (modelData.worktree_path || "")
+                                contentItem: Text {
+                                    text: parent.text; font: parent.font; color: "#58a6ff"
+                                    horizontalAlignment: Text.AlignHCenter; verticalAlignment: Text.AlignVCenter
+                                }
+                                background: Rectangle {
+                                    implicitHeight: 26; implicitWidth: 84; radius: 5
+                                    color: parent.hovered ? "#1f324d" : "#16243b"
+                                    border.color: "#388bfd"; border.width: 1
+                                }
+                                onClicked: {
+                                    if (backend && modelData.worktree_path) {
+                                        backend.open_path_in_vscode(modelData.worktree_path);
+                                    }
+                                }
+                            }
+
+                            Button {
+                                text: "📂 Explorer"
+                                font.pixelSize: 11
+                                font.weight: Font.DemiBold
+                                ToolTip.visible: hovered
+                                ToolTip.text: "Worktree-Ordner im Explorer öffnen: " + (modelData.worktree_path || "")
+                                contentItem: Text {
+                                    text: parent.text; font: parent.font; color: "#c9d1d9"
+                                    horizontalAlignment: Text.AlignHCenter; verticalAlignment: Text.AlignVCenter
+                                }
+                                background: Rectangle {
+                                    implicitHeight: 26; implicitWidth: 88; radius: 5
+                                    color: parent.hovered ? "#30363d" : "#161b22"
+                                    border.color: "#30363d"; border.width: 1
+                                }
+                                onClicked: {
+                                    if (backend && modelData.worktree_path) {
+                                        backend.open_path_in_explorer(modelData.worktree_path);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -973,11 +1262,14 @@ ColumnLayout {
                 model: migrationTabRoot.filteredMigrationStatusEntries
 
                 Rectangle {
+                    readonly property var modWorktreeEntry: (migrationTabRoot.modifiedWorktreesByName && modelData.repo_name)
+                        ? (migrationTabRoot.modifiedWorktreesByName[modelData.repo_name] || null)
+                        : null
                     Layout.fillWidth: true
                     implicitHeight: 42
                     radius: 6
                     color: "#0d1117"
-                    border.color: modelData.local_status === "FAILED" ? "#6e2626" : (modelData.local_status === "SUBMODULE_WARN" ? "#5a3e1b" : "#21262d")
+                    border.color: modelData.local_status === "FAILED" ? "#6e2626" : ((modelData.local_status === "SUBMODULE_WARN" || modWorktreeEntry) ? "#5a3e1b" : "#21262d")
                     border.width: 1
 
                     RowLayout {
@@ -1028,6 +1320,37 @@ ColumnLayout {
                             }
                         }
 
+                        Rectangle {
+                            id: modWorktreeBadge
+                            visible: !!(migrationTabRoot.modifiedWorktreesByName && modelData.repo_name && migrationTabRoot.modifiedWorktreesByName[modelData.repo_name])
+                            readonly property var entry: visible ? migrationTabRoot.modifiedWorktreesByName[modelData.repo_name] : null
+                            implicitHeight: 20
+                            implicitWidth: modWorktreeBadgeTxt.implicitWidth + 12
+                            radius: 10
+                            color: "#3d2800"
+                            border.color: "#d29922"
+                            border.width: 1
+                            Text {
+                                id: modWorktreeBadgeTxt
+                                anchors.centerIn: parent
+                                text: {
+                                    var e = modWorktreeBadge.entry;
+                                    if (!e) return "";
+                                    if (e.has_uncommitted_changes && e.has_unpushed_commits) return "✏️ Modified / ⬆️ Push";
+                                    if (e.has_uncommitted_changes) return "✏️ Modified";
+                                    return "⬆️ Push";
+                                }
+                                font.pixelSize: 10; font.weight: Font.Bold
+                                color: "#f0883e"
+                            }
+                            MouseArea {
+                                anchors.fill: parent
+                                hoverEnabled: true
+                                ToolTip.visible: containsMouse && !!(modWorktreeBadge.entry && modWorktreeBadge.entry.hint)
+                                ToolTip.text: modWorktreeBadge.entry ? (modWorktreeBadge.entry.hint || "") : ""
+                            }
+                        }
+
                         Text {
                             text: modelData.last_error ? ("⚠️ " + modelData.last_error) : (modelData.local_worktree_path || modelData.local_mirror_path || "")
                             font.family: "Consolas, monospace"
@@ -1035,6 +1358,29 @@ ColumnLayout {
                             color: modelData.last_error ? "#f85149" : "#8b949e"
                             elide: Text.ElideMiddle
                             Layout.fillWidth: true
+                        }
+
+                        // Open Worktree in VSCode Button (if worktree exists)
+                        Button {
+                            visible: !!(modelData.local_worktree_path && modelData.local_worktree_path !== "")
+                            text: "💻"
+                            font.pixelSize: 11
+                            ToolTip.visible: hovered
+                            ToolTip.text: "Worktree in VSCode öffnen: " + (modelData.local_worktree_path || "")
+                            contentItem: Text {
+                                text: parent.text; font: parent.font; color: "#58a6ff"
+                                horizontalAlignment: Text.AlignHCenter; verticalAlignment: Text.AlignVCenter
+                            }
+                            background: Rectangle {
+                                implicitHeight: 26; implicitWidth: 30; radius: 5
+                                color: parent.hovered ? "#1f324d" : "#16243b"
+                                border.color: "#388bfd"; border.width: 1
+                            }
+                            onClicked: {
+                                if (backend && modelData.local_worktree_path) {
+                                    backend.open_path_in_vscode(modelData.local_worktree_path);
+                                }
+                            }
                         }
 
                         // Open Local Backup Folder Button (if present)
@@ -1055,7 +1401,7 @@ ColumnLayout {
                             }
                             onClicked: {
                                 var p = modelData.local_worktree_path || modelData.local_mirror_path || "";
-                                if (backend && p !== "") backend.open_path(p);
+                                if (backend && p !== "") backend.open_path_in_explorer(p);
                             }
                         }
 

@@ -19,6 +19,7 @@ from .migration_service import (
     rewrite_gitmodules_to_relative,
     sort_repos_topologically,
     build_git_auth_args,
+    scan_worktree_modifications,
     VALID_BACKUP_MODES,
     VALID_FORGEJO_STRATEGIES,
 )
@@ -43,6 +44,7 @@ __all__ = [
     "rewrite_gitmodules_to_relative",
     "sort_repos_topologically",
     "build_git_auth_args",
+    "scan_worktree_modifications",
     "VALID_BACKUP_MODES",
     "VALID_FORGEJO_STRATEGIES",
 ]

@@ -1295,6 +1295,10 @@ class LocalBackupManager:
     def manifest_path(self) -> str:
         return os.path.join(self.target_dir, "backup_manifest.json")
 
+    def scan_worktree_modifications(self) -> Dict[str, Any]:
+        """Scans `<target_dir>/worktrees/` for uncommitted local modifications or unpushed commits."""
+        return scan_worktree_modifications(self.target_dir, git_executable=self.git_executable)
+
     @staticmethod
     def _probe_disk_activity(watch_path: Optional[str]) -> Tuple[int, float]:
         """
@@ -2017,6 +2021,201 @@ class LocalBackupManager:
             ok_count, total, skipped_count, warn_count, failed_count, self.manifest_path,
         )
         return manifest
+
+
+def _parse_porcelain_branch_line(branch_line: str) -> Tuple[str, int, int]:
+    """Parses a `git status --porcelain=v1 --branch` header line (`## ...`)."""
+    raw = branch_line[3:].strip() if branch_line.startswith("## ") else branch_line.lstrip("#").strip()
+    ahead_count = 0
+    behind_count = 0
+
+    bracket_match = re.search(r"\[([^\]]+)\]\s*$", raw)
+    if bracket_match:
+        bracket_text = bracket_match.group(1)
+        m_ahead = re.search(r"\bahead\s+(\d+)", bracket_text)
+        if m_ahead:
+            ahead_count = int(m_ahead.group(1))
+        m_behind = re.search(r"\bbehind\s+(\d+)", bracket_text)
+        if m_behind:
+            behind_count = int(m_behind.group(1))
+        raw_no_bracket = raw[:bracket_match.start()].strip()
+    else:
+        m_ahead = re.search(r"\bahead\s+(\d+)", raw)
+        if m_ahead:
+            ahead_count = int(m_ahead.group(1))
+        m_behind = re.search(r"\bbehind\s+(\d+)", raw)
+        if m_behind:
+            behind_count = int(m_behind.group(1))
+        raw_no_bracket = raw
+
+    if raw_no_bracket.startswith("No commits yet on "):
+        raw_no_bracket = raw_no_bracket[len("No commits yet on "):].strip()
+
+    branch = raw_no_bracket.split("...", 1)[0].strip()
+    return branch, ahead_count, behind_count
+
+
+def scan_worktree_modifications(
+    target_dir: str,
+    git_executable: str = "git",
+    timeout_seconds: int = 30,
+) -> Dict[str, Any]:
+    """
+    Scans local backup worktree clones under `<target_dir>/worktrees/` for
+    uncommitted changes (staged, unstaged, untracked) or unpushed local commits.
+    Never modifies or pushes any repository.
+    """
+    clean_target = str(target_dir or "").strip()
+    scanned_at = datetime.now(timezone.utc).isoformat()
+    if not clean_target:
+        return {
+            "target_dir": "",
+            "worktrees_dir": "",
+            "scanned_at": scanned_at,
+            "total_scanned": 0,
+            "modified_count": 0,
+            "clean_count": 0,
+            "uncommitted_repos_count": 0,
+            "unpushed_repos_count": 0,
+            "modified_repositories": [],
+            "repositories": [],
+        }
+
+    abs_target = os.path.abspath(clean_target)
+    cand_worktrees = os.path.join(abs_target, "worktrees")
+    if os.path.isdir(cand_worktrees):
+        worktrees_dir = cand_worktrees
+    elif os.path.basename(abs_target).lower() == "worktrees" and os.path.isdir(abs_target):
+        worktrees_dir = abs_target
+    else:
+        worktrees_dir = cand_worktrees
+
+    repositories: List[Dict[str, Any]] = []
+    if os.path.isdir(worktrees_dir):
+        env = os.environ.copy()
+        env["GIT_TERMINAL_PROMPT"] = "0"
+        try:
+            entries = sorted(
+                (e for e in os.scandir(worktrees_dir) if e.is_dir()),
+                key=lambda e: (e.name.lower(), e.name),
+            )
+        except OSError as exc:
+            logger.warning("Could not list worktrees directory '%s': %s", worktrees_dir, exc)
+            entries = []
+
+        for entry in entries:
+            repo_dir = entry.path
+            if not os.path.exists(os.path.join(repo_dir, ".git")):
+                continue
+
+            repo_name = entry.name
+            branch = ""
+            ahead_count = 0
+            behind_count = 0
+            staged_count = 0
+            unstaged_count = 0
+            untracked_count = 0
+            changed_files_preview: List[str] = []
+            changed_files_count = 0
+            error_msg = ""
+
+            try:
+                res = subprocess.run(
+                    [git_executable, "-c", "safe.directory=*", "status", "--porcelain=v1", "--branch"],
+                    cwd=repo_dir,
+                    env=env,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    timeout=timeout_seconds,
+                    check=False,
+                    **_hidden_subprocess_kwargs(),
+                )
+                if res.returncode != 0:
+                    error_msg = (res.stderr or res.stdout or f"git status exited with code {res.returncode}").strip()
+                else:
+                    status_lines: List[str] = []
+                    for line in (res.stdout or "").splitlines():
+                        if not line.strip():
+                            continue
+                        if line.startswith("##"):
+                            branch, ahead_count, behind_count = _parse_porcelain_branch_line(line)
+                        else:
+                            status_lines.append(line)
+
+                    for line in status_lines:
+                        if line.startswith("??"):
+                            untracked_count += 1
+                        elif len(line) >= 2:
+                            x = line[0]
+                            y = line[1]
+                            if x not in (" ", "?"):
+                                staged_count += 1
+                            if y not in (" ", "?"):
+                                unstaged_count += 1
+                        if len(changed_files_preview) < 10:
+                            file_path = line[3:].strip() if len(line) >= 3 else line.strip()
+                            if file_path:
+                                changed_files_preview.append(file_path)
+
+                    changed_files_count = len(status_lines)
+            except Exception as exc:
+                error_msg = str(exc)
+                logger.warning("Failed to scan worktree '%s': %s", repo_dir, exc)
+
+            has_uncommitted_changes = changed_files_count > 0
+            has_unpushed_commits = ahead_count > 0
+            is_modified = has_uncommitted_changes or has_unpushed_commits
+
+            if has_uncommitted_changes and has_unpushed_commits:
+                hint = "Uncommitted changes & unpushed commits — open in VSCode or Explorer to commit & push"
+            elif has_uncommitted_changes:
+                hint = "Local modifications detected — open in VSCode or Explorer to review, commit & push"
+            elif has_unpushed_commits:
+                hint = f"{ahead_count} unpushed commit(s) ahead of upstream — open in VSCode or Explorer to push"
+            elif error_msg:
+                hint = f"Status check failed: {error_msg}"
+            else:
+                hint = "Clean"
+
+            repositories.append({
+                "repo_name": repo_name,
+                "worktree_path": repo_dir,
+                "branch": branch,
+                "ahead_count": ahead_count,
+                "behind_count": behind_count,
+                "staged_count": staged_count,
+                "unstaged_count": unstaged_count,
+                "untracked_count": untracked_count,
+                "changed_files_count": changed_files_count,
+                "changed_files_preview": changed_files_preview,
+                "has_uncommitted_changes": has_uncommitted_changes,
+                "has_unpushed_commits": has_unpushed_commits,
+                "is_modified": is_modified,
+                "hint": hint,
+                "error": error_msg,
+            })
+
+    repositories.sort(key=lambda r: (r["repo_name"].lower(), r["repo_name"]))
+    modified_repositories = sorted(
+        [r for r in repositories if r["is_modified"]],
+        key=lambda r: (r["repo_name"].lower(), r["repo_name"]),
+    )
+    uncommitted_repos_count = sum(1 for r in repositories if r["has_uncommitted_changes"])
+    unpushed_repos_count = sum(1 for r in repositories if r["has_unpushed_commits"])
+
+    return {
+        "target_dir": abs_target,
+        "worktrees_dir": worktrees_dir,
+        "scanned_at": scanned_at,
+        "total_scanned": len(repositories),
+        "modified_count": len(modified_repositories),
+        "clean_count": len(repositories) - len(modified_repositories),
+        "uncommitted_repos_count": uncommitted_repos_count,
+        "unpushed_repos_count": unpushed_repos_count,
+        "modified_repositories": modified_repositories,
+        "repositories": repositories,
+    }
 
 
 VALID_FORGEJO_STRATEGIES = ("push", "pull_mirror")
