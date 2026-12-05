@@ -7,6 +7,8 @@ import sys
 import json
 import logging
 import re
+import shutil
+import subprocess
 import threading
 import urllib.parse
 from datetime import datetime, date, timedelta
@@ -97,6 +99,8 @@ class DevOpsBackend(QObject):
     submoduleConversionCompleted = Signal(dict)
     repositoryBackupCompleted = Signal(dict)
     forgejoSyncCompleted = Signal(dict)
+    worktreeScanCompleted = Signal("QVariantMap")
+    isScanningWorktreesChanged = Signal()
 
     _MIGRATION_SETTING_DB_KEYS = {
         "backup_mode": "BACKUP_MODE",
@@ -130,6 +134,9 @@ class DevOpsBackend(QObject):
         self._worker = None
         self._tag_worker = None
         self._release_doc_worker = None
+        self._is_scanning_worktrees = False
+        self._worktree_scan_worker = None
+        self._last_worktree_scan = {}
 
         # Font size & UI Scaling
         user_cfg = _load_user_settings()
@@ -8168,12 +8175,67 @@ class DevOpsBackend(QObject):
         abs_path = os.path.abspath(file_or_dir)
         if os.path.exists(abs_path):
             try:
-                os.startfile(abs_path)
+                if hasattr(os, "startfile"):
+                    os.startfile(abs_path)
+                else:
+                    from PySide6.QtGui import QDesktopServices
+                    from PySide6.QtCore import QUrl
+                    QDesktopServices.openUrl(QUrl.fromLocalFile(abs_path))
                 self.logMessage.emit(f"Opened in Explorer: {abs_path}")
             except Exception as e:
                 self.logMessage.emit(f"Failed to open path {abs_path}: {e}")
         else:
             self.logMessage.emit(f"Path does not exist: {abs_path}")
+
+    @Slot(str, result=bool)
+    def open_path_in_vscode(self, folder_path: str) -> bool:
+        """Opens a local repository/worktree directory in Visual Studio Code, or falls back to Explorer."""
+        if not folder_path or not str(folder_path).strip():
+            self.logMessage.emit("Path does not exist: (empty)")
+            return False
+
+        abs_path = os.path.abspath(str(folder_path).strip())
+        if not os.path.exists(abs_path):
+            self.logMessage.emit(f"Path does not exist: {abs_path}")
+            return False
+
+        vscode_exe = shutil.which("code") or shutil.which("code.cmd")
+        if not vscode_exe and os.name == "nt":
+            local_app_data = os.environ.get("LOCALAPPDATA", "")
+            win_candidates = []
+            if local_app_data:
+                win_candidates.extend([
+                    os.path.join(local_app_data, "Programs", "Microsoft VS Code", "bin", "code.cmd"),
+                    os.path.join(local_app_data, "Programs", "Microsoft VS Code", "Code.exe"),
+                ])
+            win_candidates.append(r"C:\Program Files\Microsoft VS Code\Code.exe")
+            for cand in win_candidates:
+                if os.path.isfile(cand):
+                    vscode_exe = cand
+                    break
+
+        if not vscode_exe:
+            self.logMessage.emit(
+                f"VSCode ('code') was not found on PATH — opening in Explorer instead: {abs_path}"
+            )
+            self.open_path_in_explorer(abs_path)
+            return False
+
+        try:
+            from azure.migration_service import _hidden_subprocess_kwargs
+            subprocess.Popen([vscode_exe, abs_path], **_hidden_subprocess_kwargs())
+            self.logMessage.emit(f"Opened in VSCode: {abs_path}")
+            return True
+        except Exception as e:
+            logger.warning("Failed to launch VSCode for '%s': %s", abs_path, e)
+            self.logMessage.emit(f"Failed to open in VSCode ({e}) — opening in Explorer instead: {abs_path}")
+            self.open_path_in_explorer(abs_path)
+            return False
+
+    @Slot(str, result=bool)
+    def openInVSCode(self, folder_path: str) -> bool:
+        """CamelCase alias for `open_path_in_vscode`."""
+        return self.open_path_in_vscode(folder_path)
 
     @Slot(str)
     def open_url(self, url_str):
@@ -10110,6 +10172,67 @@ class DevOpsBackend(QObject):
             f"Retrying failed/pending repository backups ({len(non_ok_ids)})...",
             on_success=_on_done,
         )
+
+    @Property(bool, notify=isScanningWorktreesChanged)
+    def isScanningWorktrees(self) -> bool:
+        """True while the dedicated non-blocking worktree modification scan is running."""
+        return bool(getattr(self, "_is_scanning_worktrees", False))
+
+    @Slot(result="QVariantMap")
+    def getLastWorktreeScan(self) -> dict:
+        """Returns the result dictionary from the most recent worktree modification scan."""
+        return dict(getattr(self, "_last_worktree_scan", {}) or {})
+
+    @Slot(str)
+    @Slot()
+    def scanWorktreeModificationsAsync(self, target_dir: str = ""):
+        """
+        Scans local backup worktrees for uncommitted modifications or unpushed commits
+        on a dedicated worker without being blocked by `self._is_busy`.
+        """
+        if getattr(self, "_is_scanning_worktrees", False):
+            return None
+
+        from azure.migration_service import scan_worktree_modifications
+
+        resolved_dir = (target_dir or "").strip() or self.backupTargetDir
+        self._is_scanning_worktrees = True
+        self.isScanningWorktreesChanged.emit()
+
+        def _task(worker=None):
+            return scan_worktree_modifications(resolved_dir)
+
+        def _on_finished(success, result):
+            self._is_scanning_worktrees = False
+            self._worktree_scan_worker = None
+            if success and isinstance(result, dict):
+                self._last_worktree_scan = result
+                self.isScanningWorktreesChanged.emit()
+                self.worktreeScanCompleted.emit(result)
+                total = int(result.get("total_scanned", 0) or 0)
+                modified = int(result.get("modified_count", 0) or 0)
+                if modified > 0:
+                    repo_names = ", ".join(
+                        str(r.get("repo_name", ""))
+                        for r in (result.get("modified_repositories") or [])
+                        if r.get("repo_name")
+                    )
+                    self.logMessage.emit(
+                        f"⚠️ Worktree scan complete ({total} scanned): {modified} modified repository/repositories ({repo_names}) — open in VSCode or Explorer to commit & push."
+                    )
+                else:
+                    self.logMessage.emit(
+                        f"✅ Worktree scan complete ({total} scanned): all worktrees are clean."
+                    )
+            else:
+                self.isScanningWorktreesChanged.emit()
+                self.logMessage.emit(f"❌ Worktree scan failed: {result}")
+
+        worker = TaskWorker(_task)
+        self._worktree_scan_worker = worker
+        worker.finished_task.connect(_on_finished)
+        worker.start()
+        return worker
 
     @Property(str, notify=migrationSettingsChanged)
     def forgejoUrl(self) -> str:

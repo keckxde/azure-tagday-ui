@@ -36,6 +36,7 @@ from azure.migration_service import (
     extract_dubious_ownership_paths,
     parse_gitmodules_content,
     rewrite_gitmodules_to_relative,
+    scan_worktree_modifications,
     sort_repos_topologically,
 )
 
@@ -1298,6 +1299,199 @@ class TestPath2ForgejoStandbySync(unittest.TestCase):
         finally:
             devops_helper.AZURE_PROJECT_ID = orig_project_id
             devops_helper.BASE_FOLDER = orig_base_folder
+
+    def test_scan_worktree_modifications_detects_dirty_unpushed_and_clean_repos(self):
+        """
+        Verifies `scan_worktree_modifications` and `LocalBackupManager.scan_worktree_modifications`
+        accurately detect uncommitted changes and unpushed local commits across `<target_dir>/worktrees/`
+        without ever pushing to upstream remotes.
+        """
+        from azure import scan_worktree_modifications as exported_scan
+
+        scan_target = os.path.join(self.tmp_dir.name, "scan_backup_target")
+        worktrees_dir = os.path.join(scan_target, "worktrees")
+        bare_remotes_dir = os.path.join(self.tmp_dir.name, "scan_bare_remotes")
+        seed_dir = os.path.join(self.tmp_dir.name, "scan_seed")
+        os.makedirs(worktrees_dir, exist_ok=True)
+        os.makedirs(bare_remotes_dir, exist_ok=True)
+        os.makedirs(seed_dir, exist_ok=True)
+
+        remote_heads_before = {}
+        for name in ("CleanRepo", "DirtyRepo", "UnpushedRepo"):
+            bare_path = os.path.join(bare_remotes_dir, f"{name}.git")
+            seed_repo = os.path.join(seed_dir, name)
+            wt_repo = os.path.join(worktrees_dir, name)
+
+            self._run_git(["init", "--bare", "-b", "dev", bare_path], self.tmp_dir.name)
+            self._run_git(["clone", bare_path, seed_repo], self.tmp_dir.name)
+            self._run_git(["checkout", "-b", "dev"], seed_repo)
+            with open(os.path.join(seed_repo, "README.md"), "w", encoding="utf-8") as f:
+                f.write(f"# {name}\n")
+            self._run_git(["add", "README.md"], seed_repo)
+            self._run_git(["commit", "-m", f"Initial commit for {name}"], seed_repo)
+            self._run_git(["push", "-u", "origin", "dev"], seed_repo)
+            remote_heads_before[name] = self._run_git(["rev-parse", "refs/heads/dev"], bare_path)
+
+            self._run_git(["clone", "-b", "dev", bare_path, wt_repo], self.tmp_dir.name)
+
+        # 1. DirtyRepo: modified tracked file + untracked file
+        dirty_wt = os.path.join(worktrees_dir, "DirtyRepo")
+        with open(os.path.join(dirty_wt, "README.md"), "a", encoding="utf-8") as f:
+            f.write("Local edit\n")
+        with open(os.path.join(dirty_wt, "untracked_notes.txt"), "w", encoding="utf-8") as f:
+            f.write("draft\n")
+
+        # 2. UnpushedRepo: committed locally ahead of origin/dev
+        unpushed_wt = os.path.join(worktrees_dir, "UnpushedRepo")
+        with open(os.path.join(unpushed_wt, "feature.txt"), "w", encoding="utf-8") as f:
+            f.write("new feature\n")
+        self._run_git(["add", "feature.txt"], unpushed_wt)
+        self._run_git(["commit", "-m", "Local unpushed commit"], unpushed_wt)
+
+        res = exported_scan(scan_target)
+        self.assertEqual(res["target_dir"], os.path.abspath(scan_target))
+        self.assertEqual(res["worktrees_dir"], os.path.abspath(worktrees_dir))
+        self.assertEqual(res["total_scanned"], 3)
+        self.assertEqual(res["modified_count"], 2)
+        self.assertEqual(res["clean_count"], 1)
+        self.assertEqual(res["uncommitted_repos_count"], 1)
+        self.assertEqual(res["unpushed_repos_count"], 1)
+
+        mod_names = [r["repo_name"] for r in res["modified_repositories"]]
+        self.assertEqual(mod_names, ["DirtyRepo", "UnpushedRepo"])
+
+        by_name = {r["repo_name"]: r for r in res["repositories"]}
+        clean_entry = by_name["CleanRepo"]
+        self.assertFalse(clean_entry["is_modified"])
+        self.assertEqual(clean_entry["hint"], "Clean")
+        self.assertEqual(clean_entry["branch"], "dev")
+
+        dirty_entry = by_name["DirtyRepo"]
+        self.assertTrue(dirty_entry["is_modified"])
+        self.assertTrue(dirty_entry["has_uncommitted_changes"])
+        self.assertFalse(dirty_entry["has_unpushed_commits"])
+        self.assertGreaterEqual(dirty_entry["changed_files_count"], 2)
+        self.assertGreaterEqual(dirty_entry["unstaged_count"], 1)
+        self.assertGreaterEqual(dirty_entry["untracked_count"], 1)
+        self.assertIn("README.md", dirty_entry["changed_files_preview"])
+        self.assertIn("untracked_notes.txt", dirty_entry["changed_files_preview"])
+        self.assertIn("VSCode or Explorer", dirty_entry["hint"])
+
+        unpushed_entry = by_name["UnpushedRepo"]
+        self.assertTrue(unpushed_entry["is_modified"])
+        self.assertFalse(unpushed_entry["has_uncommitted_changes"])
+        self.assertTrue(unpushed_entry["has_unpushed_commits"])
+        self.assertEqual(unpushed_entry["ahead_count"], 1)
+        self.assertIn("unpushed commit", unpushed_entry["hint"])
+        self.assertIn("VSCode or Explorer", unpushed_entry["hint"])
+
+        # Convenience method on LocalBackupManager matches direct helper
+        mgr = LocalBackupManager(target_dir=scan_target, mode="worktree", auto_configure_safe_directory=False)
+        mgr_res = mgr.scan_worktree_modifications()
+        self.assertEqual(mgr_res["modified_count"], 2)
+        self.assertEqual([r["repo_name"] for r in mgr_res["modified_repositories"]], ["DirtyRepo", "UnpushedRepo"])
+
+        # Confirm scanner never pushed to any upstream bare remote
+        for name, old_sha in remote_heads_before.items():
+            bare_path = os.path.join(bare_remotes_dir, f"{name}.git")
+            self.assertEqual(self._run_git(["rev-parse", "refs/heads/dev"], bare_path), old_sha)
+
+    def test_backend_worktree_scan_and_open_in_vscode_or_explorer(self):
+        """
+        Verifies `DevOpsBackend.scanWorktreeModificationsAsync()` runs non-blockingly even when
+        `backend._is_busy = True`, emits `worktreeScanCompleted`, stores `getLastWorktreeScan()`,
+        and verifies `open_path_in_vscode()` + Explorer fallback + `SettingsMigrationTab.qml`.
+        """
+        import copy
+        import time
+        from unittest.mock import patch
+        import gui.backend as backend_mod
+        import gui.services.settings_service as settings_svc
+        from gui.backend import DevOpsBackend
+        from PySide6.QtCore import QCoreApplication, QUrl
+        from PySide6.QtGui import QGuiApplication
+        from PySide6.QtQml import QQmlApplicationEngine, QQmlComponent
+
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        _app = QGuiApplication.instance() or QGuiApplication([])
+
+        scan_target = os.path.join(self.tmp_dir.name, "backend_scan_target")
+        sample_wt = os.path.join(scan_target, "worktrees", "SampleRepo")
+        os.makedirs(sample_wt, exist_ok=True)
+        self._run_git(["init", "-b", "dev"], sample_wt)
+        with open(os.path.join(sample_wt, "file.txt"), "w", encoding="utf-8") as f:
+            f.write("hello\n")
+        self._run_git(["add", "file.txt"], sample_wt)
+        self._run_git(["commit", "-m", "init"], sample_wt)
+        with open(os.path.join(sample_wt, "file.txt"), "a", encoding="utf-8") as f:
+            f.write("dirty\n")
+
+        store = {}
+        with patch.object(backend_mod, "_load_user_settings", side_effect=lambda: copy.deepcopy(store)), \
+             patch.object(backend_mod, "_save_user_settings", side_effect=lambda cfg: store.update(copy.deepcopy(cfg))), \
+             patch.object(settings_svc, "load_user_settings", side_effect=lambda: copy.deepcopy(store)), \
+             patch.object(DevOpsBackend, "configureGitSafeDirectory", return_value=[]), \
+             patch.object(DevOpsBackend, "startup_load_async", return_value=None):
+
+            backend = DevOpsBackend()
+            if hasattr(backend, "_auto_sync_timer") and backend._auto_sync_timer:
+                backend._auto_sync_timer.stop()
+
+            # Simulate another long-running job holding _is_busy=True
+            backend._is_busy = True
+
+            scan_events = []
+            scanning_states = []
+            backend.worktreeScanCompleted.connect(lambda res: scan_events.append(res))
+            backend.isScanningWorktreesChanged.connect(lambda: scanning_states.append(backend.isScanningWorktrees))
+
+            worker = backend.scanWorktreeModificationsAsync(scan_target)
+            self.assertIsNotNone(worker)
+
+            deadline = time.monotonic() + 10.0
+            while not scan_events and time.monotonic() < deadline:
+                QCoreApplication.processEvents()
+                time.sleep(0.02)
+            if worker.isRunning():
+                worker.wait(5000)
+                QCoreApplication.processEvents()
+
+            self.assertEqual(len(scan_events), 1)
+            self.assertFalse(backend.isScanningWorktrees)
+            self.assertIn(True, scanning_states)
+            self.assertIn(False, scanning_states)
+
+            scan_res = scan_events[0]
+            self.assertEqual(scan_res["total_scanned"], 1)
+            self.assertEqual(scan_res["modified_count"], 1)
+            self.assertEqual(scan_res["modified_repositories"][0]["repo_name"], "SampleRepo")
+            self.assertEqual(backend.getLastWorktreeScan().get("modified_count"), 1)
+
+            # Verify open_path_in_vscode launches VSCode with hidden subprocess kwargs when found
+            with patch("gui.backend.shutil.which", return_value="/usr/bin/code"), \
+                 patch("gui.backend.subprocess.Popen") as mock_popen:
+                ok = backend.open_path_in_vscode(sample_wt)
+                self.assertTrue(ok)
+                mock_popen.assert_called_once()
+                call_args, call_kwargs = mock_popen.call_args
+                self.assertEqual(call_args[0], ["/usr/bin/code", os.path.abspath(sample_wt)])
+                self.assertEqual(call_kwargs.get("stdin"), subprocess.DEVNULL)
+                if os.name == "nt":
+                    self.assertEqual(call_kwargs.get("creationflags"), subprocess.CREATE_NO_WINDOW)
+
+            # Verify fallback to open_path_in_explorer when VSCode is not found
+            with patch("gui.backend.shutil.which", return_value=None), \
+                 patch("gui.backend.os.path.isfile", return_value=False), \
+                 patch.object(backend, "open_path_in_explorer") as mock_explorer:
+                ok_missing = backend.openInVSCode(sample_wt)
+                self.assertFalse(ok_missing)
+                mock_explorer.assert_called_once_with(os.path.abspath(sample_wt))
+
+            # Verify SettingsMigrationTab.qml compiles with zero QML errors
+            engine = QQmlApplicationEngine()
+            mig_qml = os.path.join(src_dir, "gui", "qml", "views", "settings", "SettingsMigrationTab.qml")
+            comp = QQmlComponent(engine, QUrl.fromLocalFile(mig_qml))
+            self.assertFalse(comp.isError(), f"SettingsMigrationTab.qml errors: {[e.toString() for e in comp.errors()]}")
 
 
 
