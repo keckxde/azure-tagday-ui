@@ -94,8 +94,8 @@ Item {
                                 spacing: 8
 
                                 Button {
-                                    text: "⚡ Generate Tag Day Report"
-                                    enabled: backend ? !backend.isBusy : false
+                                    text: (backend && backend.isGeneratingReleaseDoc) ? "⏳ Generating..." : "⚡ Generate Tag Day Report"
+                                    enabled: backend ? !backend.isGeneratingReleaseDoc : false
                                     font.weight: Font.DemiBold
                                     contentItem: Text {
                                         text: parent.text
@@ -444,8 +444,8 @@ Item {
                                 spacing: 8
 
                                 Button {
-                                    text: "⚡ Generate Release Notes"
-                                    enabled: backend ? !backend.isBusy : false
+                                    text: (backend && backend.isGeneratingReleaseDoc) ? "⏳ Generating..." : "⚡ Generate Release Notes"
+                                    enabled: backend ? !backend.isGeneratingReleaseDoc : false
                                     font.weight: Font.DemiBold
                                     contentItem: Text {
                                         text: parent.text

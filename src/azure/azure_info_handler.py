@@ -1593,6 +1593,21 @@ class AzureInfoHandler(AzureBaseClient):
         """
         try:
             repos = self.get_repositories(project_id)
+            if cache_db and hasattr(cache_db, "_connection") and repos:
+                try:
+                    disabled_ids = [
+                        (str(r["id"]),)
+                        for r in repos
+                        if isinstance(r, dict) and r.get("id") and r.get("isDisabled")
+                    ]
+                    if disabled_ids:
+                        with cache_db._connection() as conn:
+                            conn.executemany(
+                                "UPDATE repositories SET is_disabled = 1 WHERE id = ?",
+                                disabled_ids,
+                            )
+                except Exception as e:
+                    logger.debug("Error syncing disabled repository flags to cache: %s", e)
             if cache_db and hasattr(cache_db, "reconcile_deleted_repositories"):
                 try:
                     active_names = [r.get("name") for r in repos if r.get("name")]
@@ -2015,7 +2030,7 @@ class AzureInfoHandler(AzureBaseClient):
             "had_permission_error": had_permission_error
         }
 
-    def create_repository_tag(self, project_id, repo_id_or_name, tag_name, branch_name="dev", message="", cache_db=None):
+    def create_repository_tag(self, project_id, repo_id_or_name, tag_name, branch_name="dev", message="", cache_db=None, fast_cache_update=False):
         """
         Creates a Git tag on the target branch (default 'dev') in Azure DevOps / TFS and updates local cache.
 
@@ -2026,6 +2041,8 @@ class AzureInfoHandler(AzureBaseClient):
             branch_name (str, optional): Target branch to tag (e.g. 'dev', 'main'). Defaults to 'dev'.
             message (str, optional): Tag annotation message / description.
             cache_db (AzureDevOpsCache, optional): Database cache instance to update upon success.
+            fast_cache_update (bool, optional): If True, resolve repo ID from cache_db first and persist
+                only the created tag via cache_db.save_single_tag() instead of a full sync_single_repository().
 
         Returns:
             dict: Dictionary with success status, details, and message.
@@ -2036,17 +2053,38 @@ class AzureInfoHandler(AzureBaseClient):
 
         repo_id = str(repo_id_or_name).strip()
         repo_name = repo_id
+        resolved_from_cache = False
+
+        if fast_cache_update and cache_db and hasattr(cache_db, "_connection"):
+            try:
+                with cache_db._connection() as conn:
+                    row = conn.execute(
+                        "SELECT id, name FROM repositories WHERE LOWER(name) = LOWER(?) OR LOWER(id) = LOWER(?) LIMIT 1",
+                        (repo_id, repo_id),
+                    ).fetchone()
+                    if row is not None:
+                        try:
+                            cand_id, cand_name = row["id"], row["name"]
+                        except (TypeError, KeyError, IndexError):
+                            cand_id, cand_name = row[0], row[1]
+                        if isinstance(cand_id, str) and cand_id:
+                            repo_id = cand_id
+                            repo_name = cand_name if isinstance(cand_name, str) and cand_name else repo_id
+                            resolved_from_cache = True
+            except Exception as e:
+                logger.debug(f"Could not query repos from local cache to resolve repo ID: {e}")
 
         # Resolve repo ID if name was provided
-        try:
-            repos = self.get_repositories(project_id)
-            for r in repos:
-                if r.get("name", "").lower() == repo_id.lower() or r.get("id", "").lower() == repo_id.lower():
-                    repo_id = r.get("id")
-                    repo_name = r.get("name")
-                    break
-        except Exception as e:
-            logger.debug(f"Could not query repos from server to resolve repo ID: {e}")
+        if not resolved_from_cache:
+            try:
+                repos = self.get_repositories(project_id)
+                for r in repos:
+                    if r.get("name", "").lower() == repo_id.lower() or r.get("id", "").lower() == repo_id.lower():
+                        repo_id = r.get("id")
+                        repo_name = r.get("name")
+                        break
+            except Exception as e:
+                logger.debug(f"Could not query repos from server to resolve repo ID: {e}")
 
         clean_branch = branch_name.strip().replace("refs/heads/", "")
         commit_id = self.get_branch_commit_id(project_id, repo_id, clean_branch)
@@ -2117,10 +2155,7 @@ class AzureInfoHandler(AzureBaseClient):
 
         # Update local cache and auto-sync repository tags, branches, and references
         if cache_db:
-            try:
-                self.sync_single_repository(project_id, repo_id, cache_db=cache_db)
-            except Exception as sync_err:
-                logger.warning("Failed to auto-sync repository '%s' after tag creation: %s. Saving single tag fallback...", repo_name, sync_err)
+            if fast_cache_update:
                 try:
                     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                     cache_db.save_single_tag(
@@ -2133,6 +2168,23 @@ class AzureInfoHandler(AzureBaseClient):
                     )
                 except Exception as db_err:
                     logger.warning("Failed to save newly created tag into local cache DB: %s", db_err)
+            else:
+                try:
+                    self.sync_single_repository(project_id, repo_id, cache_db=cache_db)
+                except Exception as sync_err:
+                    logger.warning("Failed to auto-sync repository '%s' after tag creation: %s. Saving single tag fallback...", repo_name, sync_err)
+                    try:
+                        now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                        cache_db.save_single_tag(
+                            repo_id=repo_id,
+                            tag_name=clean_tag,
+                            commit_id=commit_id,
+                            commit_date=now_str,
+                            committer="GUI User",
+                            comment=tag_comment
+                        )
+                    except Exception as db_err:
+                        logger.warning("Failed to save newly created tag into local cache DB: %s", db_err)
 
         return {
             "success": True,

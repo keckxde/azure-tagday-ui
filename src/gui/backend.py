@@ -80,6 +80,8 @@ class DevOpsBackend(QObject):
     statusMessageChanged = Signal()
     progressChanged = Signal()
     connectionLost = Signal(str)            # error description on repository server disconnect
+    isTaggingChanged = Signal()
+    isGeneratingReleaseDocChanged = Signal()
     tagCreated = Signal(str, str, bool, str) # repo_name, tag_name, success, message
     reportsDirChanged = Signal()
     teamMotivationChanged = Signal()
@@ -96,6 +98,17 @@ class DevOpsBackend(QObject):
     repositoryBackupCompleted = Signal(dict)
     forgejoSyncCompleted = Signal(dict)
 
+    _MIGRATION_SETTING_DB_KEYS = {
+        "backup_mode": "BACKUP_MODE",
+        "backup_target_dir": "BACKUP_TARGET_DIR",
+        "git_timeout_minutes": "BACKUP_GIT_TIMEOUT_MINUTES",
+        "forgejo_url": "FORGEJO_URL",
+        "forgejo_token": "FORGEJO_TOKEN",
+        "forgejo_org": "FORGEJO_ORG",
+        "forgejo_strategy": "FORGEJO_STRATEGY",
+        "auto_standby_sync": "AUTO_STANDBY_SYNC",
+    }
+
     @staticmethod
     def _scale_for_font_mode(mode):
         m = (mode or "medium").lower()
@@ -110,9 +123,13 @@ class DevOpsBackend(QObject):
     def __init__(self, parent=None):
         super().__init__(parent)
         self._is_busy = False
+        self._is_tagging = False
+        self._is_generating_release_doc = False
         self._status_message = "Ready"
         self._progress = 0
         self._worker = None
+        self._tag_worker = None
+        self._release_doc_worker = None
 
         # Font size & UI Scaling
         user_cfg = _load_user_settings()
@@ -224,7 +241,12 @@ class DevOpsBackend(QObject):
         if not self._team_motivation_score_config or not isinstance(self._team_motivation_score_config, dict):
             self._team_motivation_score_config = team_motivation.get_default_score_config()
         self._custom_deadline_field = _load_user_settings().get("custom_deadline_field", "") or utils.get_configured_deadline_field()
-        self._reports_dir = user_cfg.get("reports_dir", "")
+        reports_by_proj = user_cfg.get("reports_dir_by_project") if isinstance(user_cfg.get("reports_dir_by_project"), dict) else {}
+        self._reports_dir = (
+            os.path.normpath(str(user_cfg.get("reports_dir", "")).strip())
+            if (not reports_by_proj and str(user_cfg.get("reports_dir", "") or "").strip())
+            else ""
+        )
         if self._reports_dir:
             devops_helper.BASE_FOLDER = self._reports_dir
         self._info_handler = None
@@ -409,8 +431,9 @@ class DevOpsBackend(QObject):
             cfg = self._prune_missing_database_references()
             if cfg.get("custom_deadline_field"):
                 self._custom_deadline_field = cfg["custom_deadline_field"]
-            if cfg.get("reports_dir"):
-                self._reports_dir = cfg["reports_dir"]
+            cfg_reports_by_proj = cfg.get("reports_dir_by_project") if isinstance(cfg.get("reports_dir_by_project"), dict) else {}
+            if not cfg_reports_by_proj and cfg.get("reports_dir"):
+                self._reports_dir = os.path.normpath(str(cfg["reports_dir"]).strip())
                 devops_helper.BASE_FOLDER = self._reports_dir
             custom_db = cfg.get("db_path")
             if custom_db and os.path.exists(custom_db):
@@ -475,6 +498,44 @@ class DevOpsBackend(QObject):
             data = self._compute_all_cache_data()
             self._apply_computed_cache_data(data)
 
+    def _resolve_project_reports_dir(self, db_cfg=None) -> str:
+        """
+        Resolves the target reports directory with per-project isolation:
+        1. Active project SQLite DB `project_config` (`REPORTS_DIR`, `reports_dir`, `BASE_FOLDER`, `base_folder`)
+        2. `user_settings["reports_dir_by_project"][proj_key]`
+        3. Legacy global `user_settings["reports_dir"]` ONLY when `reports_dir_by_project` is absent/empty
+        4. Empty string `""` (meaning default `utils.get_reports_dir()`).
+        """
+        cfg_map = db_cfg if isinstance(db_cfg, dict) else None
+        if cfg_map is None and getattr(self, "_cache_db", None) is not None:
+            try:
+                cfg_map = self._cache_db.get_all_config() or {}
+            except Exception:
+                cfg_map = {}
+        cfg_map = cfg_map or {}
+
+        if "REPORTS_DIR" in cfg_map:
+            return str(cfg_map["REPORTS_DIR"] or "").strip()
+        if "reports_dir" in cfg_map:
+            return str(cfg_map["reports_dir"] or "").strip()
+        if cfg_map.get("BASE_FOLDER") or cfg_map.get("base_folder"):
+            return str(cfg_map.get("BASE_FOLDER") or cfg_map.get("base_folder") or "").strip()
+
+        user_cfg = _load_user_settings() or {}
+        reports_by_proj = (
+            user_cfg.get("reports_dir_by_project")
+            if isinstance(user_cfg.get("reports_dir_by_project"), dict)
+            else {}
+        )
+        proj_key = self._get_migration_project_key()
+        if proj_key and proj_key in reports_by_proj and reports_by_proj[proj_key] is not None:
+            return str(reports_by_proj[proj_key] or "").strip()
+
+        if not reports_by_proj:
+            return str(user_cfg.get("reports_dir") or "").strip()
+
+        return ""
+
     def _load_project_config_from_db(self, cache_db):
         """Loads and applies configuration keys stored in the database's project_config table."""
         if not cache_db:
@@ -499,6 +560,14 @@ class DevOpsBackend(QObject):
                             self._project_id = r_row["project_id"]
                             self._selected_project = ""
                             self._stats["project_name"] = r_row["project_id"]
+
+                devops_helper.TAGDAY_FILE_MD = os.getenv("TAGDAY_FILE_MD") or "TAGDAY.md"
+                devops_helper.REVISION_FILE_MD = os.getenv("REVISION_FILE_MD") or "REVISION.md"
+                devops_helper.BUILD_ARTIFACTS_MD = os.getenv("BUILD_ARTIFACTS_MD") or "BUILD_ARTIFACTS.md"
+                devops_helper.BUILD_ARTIFACTS_CSV = os.getenv("BUILD_ARTIFACTS_CSV") or "BUILD_ARTIFACTS.csv"
+                resolved_reports_dir = self._resolve_project_reports_dir(db_cfg={})
+                self._reports_dir = os.path.normpath(resolved_reports_dir) if resolved_reports_dir else ""
+                devops_helper.BASE_FOLDER = self._reports_dir if self._reports_dir else utils.get_reports_dir()
                 return
 
             if db_cfg.get("AZURE_BASE_URL"):
@@ -547,17 +616,13 @@ class DevOpsBackend(QObject):
                 devops_helper.IGNORE_REPOS = db_cfg["IGNORE_REPOS"]
             if "FILTER_REPOS" in db_cfg:
                 devops_helper.FILTER_REPOS = db_cfg["FILTER_REPOS"]
-            if "TAGDAY_FILE_MD" in db_cfg:
-                devops_helper.TAGDAY_FILE_MD = db_cfg["TAGDAY_FILE_MD"]
-            if "REVISION_FILE_MD" in db_cfg:
-                devops_helper.REVISION_FILE_MD = db_cfg["REVISION_FILE_MD"]
-            if "BUILD_ARTIFACTS_MD" in db_cfg:
-                devops_helper.BUILD_ARTIFACTS_MD = db_cfg["BUILD_ARTIFACTS_MD"]
-            if "BUILD_ARTIFACTS_CSV" in db_cfg:
-                devops_helper.BUILD_ARTIFACTS_CSV = db_cfg["BUILD_ARTIFACTS_CSV"]
-            if db_cfg.get("REPORTS_DIR") or db_cfg.get("reports_dir") or db_cfg.get("BASE_FOLDER") or db_cfg.get("base_folder"):
-                self._reports_dir = db_cfg.get("REPORTS_DIR") or db_cfg.get("reports_dir") or db_cfg.get("BASE_FOLDER") or db_cfg.get("base_folder")
-                devops_helper.BASE_FOLDER = self._reports_dir
+            devops_helper.TAGDAY_FILE_MD = (db_cfg.get("TAGDAY_FILE_MD") or "").strip() or os.getenv("TAGDAY_FILE_MD") or "TAGDAY.md"
+            devops_helper.REVISION_FILE_MD = (db_cfg.get("REVISION_FILE_MD") or "").strip() or os.getenv("REVISION_FILE_MD") or "REVISION.md"
+            devops_helper.BUILD_ARTIFACTS_MD = (db_cfg.get("BUILD_ARTIFACTS_MD") or "").strip() or os.getenv("BUILD_ARTIFACTS_MD") or "BUILD_ARTIFACTS.md"
+            devops_helper.BUILD_ARTIFACTS_CSV = (db_cfg.get("BUILD_ARTIFACTS_CSV") or "").strip() or os.getenv("BUILD_ARTIFACTS_CSV") or "BUILD_ARTIFACTS.csv"
+            resolved_reports_dir = self._resolve_project_reports_dir(db_cfg=db_cfg or {})
+            self._reports_dir = os.path.normpath(resolved_reports_dir) if resolved_reports_dir else ""
+            devops_helper.BASE_FOLDER = self._reports_dir if self._reports_dir else utils.get_reports_dir()
             if "RECENT_DELAY" in db_cfg:
                 try:
                     devops_helper.RECENT_DELAY = int(db_cfg["RECENT_DELAY"])
@@ -588,6 +653,17 @@ class DevOpsBackend(QObject):
             self.changeFiltersChanged.emit()
         except Exception as e:
             logger.warning(f"Error reading project config from database: {e}")
+        finally:
+            if hasattr(self, "reportsDirChanged"):
+                try:
+                    self.reportsDirChanged.emit()
+                except Exception:
+                    pass
+            if hasattr(self, "migrationSettingsChanged"):
+                try:
+                    self.migrationSettingsChanged.emit()
+                except Exception:
+                    pass
 
     @Property(str, notify=settingsChanged)
     def dbPath(self):
@@ -1327,6 +1403,14 @@ class DevOpsBackend(QObject):
     @Property(bool, notify=busyChanged)
     def isBusy(self):
         return self._is_busy
+
+    @Property(bool, notify=isTaggingChanged)
+    def isTagging(self) -> bool:
+        return bool(getattr(self, "_is_tagging", False))
+
+    @Property(bool, notify=isGeneratingReleaseDocChanged)
+    def isGeneratingReleaseDoc(self) -> bool:
+        return bool(getattr(self, "_is_generating_release_doc", False))
 
     @Property(str, notify=statusMessageChanged)
     def statusMessage(self):
@@ -3551,22 +3635,30 @@ class DevOpsBackend(QObject):
 
     @Slot(str)
     def setReportsDir(self, path):
-        """Sets the configured target directory for reports and persists it."""
+        """Sets the configured target directory for reports and persists it per project."""
         clean_path = (path or "").strip()
         if clean_path:
             clean_path = os.path.normpath(clean_path)
-        self._reports_dir = clean_path
-        devops_helper.BASE_FOLDER = clean_path if clean_path else os.getcwd()
-
-        cfg = _load_user_settings()
-        cfg["reports_dir"] = clean_path
-        _save_user_settings(cfg)
 
         if self._cache_db:
             try:
                 self._cache_db.set_config("REPORTS_DIR", clean_path)
+                self._cache_db.set_config("reports_dir", clean_path)
             except Exception as e:
                 logger.warning(f"Could not persist REPORTS_DIR to SQLite project_config: {e}")
+
+        cfg = _load_user_settings() or {}
+        proj_key = self._get_migration_project_key()
+        if proj_key:
+            by_proj = dict(cfg.get("reports_dir_by_project") or {}) if isinstance(cfg.get("reports_dir_by_project"), dict) else {}
+            by_proj[proj_key] = clean_path
+            cfg["reports_dir_by_project"] = by_proj
+        else:
+            cfg["reports_dir"] = clean_path
+        _save_user_settings(cfg)
+
+        self._reports_dir = clean_path
+        devops_helper.BASE_FOLDER = clean_path if clean_path else utils.get_reports_dir()
 
         self.reportsDirChanged.emit()
         self.settingsChanged.emit()
@@ -3621,10 +3713,7 @@ class DevOpsBackend(QObject):
 
     @Slot()
     def generate_tagday_report_async(self):
-        """Generates the Tag Day release report in background."""
-        if self._is_busy:
-            return
-
+        """Generates the Tag Day release report in background using a dedicated worker."""
         def _work(worker):
             worker.log_message.emit("Generating Tag Day release notes report...")
             reports_dir = self.get_effective_reports_dir()
@@ -3639,7 +3728,7 @@ class DevOpsBackend(QObject):
             worker.log_message.emit(f"Tag Day report generated successfully: {os.path.join(reports_dir, devops_helper.TAGDAY_FILE_MD)}")
             return "Tag Day report generated"
 
-        self._run_worker(_work, "Generating Tag Day report...")
+        return self._run_release_doc_worker(_work, "Generating Tag Day report...")
 
     @Slot()
     def generate_storage_report_async(self):
@@ -3695,10 +3784,7 @@ class DevOpsBackend(QObject):
 
     @Slot()
     def generate_revision_report_async(self):
-        """Generates the Release Notes / REVISION.md report in background."""
-        if self._is_busy:
-            return
-
+        """Generates the Release Notes / REVISION.md report in background using a dedicated worker."""
         def _work(worker):
             worker.log_message.emit("Generating Release Notes (REVISION.md)...")
             reports_dir = self.get_effective_reports_dir()
@@ -3713,7 +3799,7 @@ class DevOpsBackend(QObject):
             worker.log_message.emit(f"Release Notes updated successfully: {revision_md_path}")
             return "Release Notes generated successfully"
 
-        self._run_worker(_work, "Generating Release Notes...")
+        return self._run_release_doc_worker(_work, "Generating Release Notes...")
 
     @Slot()
     def open_revision_file(self):
@@ -3914,9 +4000,10 @@ class DevOpsBackend(QObject):
     @Slot(str, str, str, str)
     def create_tag_async(self, repo_name_or_id, tag_name, branch_name="dev", message=""):
         """
-        Creates a Git tag on the specified branch (default 'dev') in TFS / Azure DevOps in background.
+        Creates a Git tag on the specified branch (default 'dev') in TFS / Azure DevOps in background
+        using a dedicated worker independent of the main busy/sync worker.
         """
-        if self._is_busy:
+        if getattr(self, "_is_tagging", False):
             return
 
         def _work(worker):
@@ -3937,7 +4024,8 @@ class DevOpsBackend(QObject):
                 tag_name=tag_name,
                 branch_name=target_branch,
                 message=message,
-                cache_db=self._cache_db
+                cache_db=self._cache_db,
+                fast_cache_update=True,
             )
 
             actual_repo = res.get("repo_name", repo_name_or_id)
@@ -3946,27 +4034,93 @@ class DevOpsBackend(QObject):
             success_msg = f"Successfully created tag '{actual_tag}' on repository '{actual_repo}' (branch '{res.get('branch_name', target_branch)}', commit {cid})"
             worker.log_message.emit(success_msg)
             logger.info(success_msg)
-            return success_msg
 
-        def _on_success(result_msg):
+            td_raw = None
+            if self._cache_db:
+                try:
+                    import generate_tagday_report
+                    td_raw = generate_tagday_report.load_tagday_data(self._cache_db, project_id=project_id)
+                except Exception as td_err:
+                    logger.debug("Could not precompute TagDay data after tag creation: %s", td_err)
+
+            return {
+                "_skip_full_refresh": True,
+                "message": success_msg,
+                "repo_id": res.get("repo_id", ""),
+                "repo_name": actual_repo,
+                "tag_name": actual_tag,
+                "branch_name": res.get("branch_name", target_branch),
+                "commit_id": res.get("commit_id", ""),
+                "td_raw": td_raw,
+            }
+
+        def _on_success(result):
+            result_msg = result.get("message", "") if isinstance(result, dict) else str(result)
+            if isinstance(result, dict):
+                if result.get("td_raw"):
+                    self._populate_tagday_data(result["td_raw"])
+
+                actual_repo = result.get("repo_name") or repo_name_or_id
+                actual_repo_id = result.get("repo_id") or ""
+                actual_tag = result.get("tag_name") or tag_name
+                if actual_tag and self._repositories:
+                    sem = utils.parse_semver_tuple(actual_tag)
+                    is_unstable = (sem != (0, 0, 0)) and bool(sem[1] % 2)
+                    target_keys = {
+                        str(k).strip().lower()
+                        for k in (repo_name_or_id, actual_repo, actual_repo_id)
+                        if k
+                    }
+                    updated_repos = False
+                    for repo_entry in self._repositories:
+                        entry_name = str(repo_entry.get("name") or "").strip().lower()
+                        entry_id = str(repo_entry.get("id") or "").strip().lower()
+                        if entry_name in target_keys or entry_id in target_keys:
+                            repo_entry["latest_tag"] = actual_tag
+                            if is_unstable:
+                                repo_entry["latest_unstable_tag"] = actual_tag
+                                repo_entry["unstable_tag"] = actual_tag
+                            else:
+                                repo_entry["latest_stable_tag"] = actual_tag
+                                repo_entry["stable_tag"] = actual_tag
+                            updated_repos = True
+                            break
+                    if updated_repos:
+                        self.repositoriesChanged.emit()
+
             self.logMessage.emit(f"✅ {result_msg}")
             self.tagCreated.emit(str(repo_name_or_id), str(tag_name), True, str(result_msg))
-            try:
-                self.load_interactive_reports()
-                self.refresh_all_data()
-            except Exception as ref_err:
-                logger.debug(f"Could not refresh interactive reports after tag creation: {ref_err}")
 
         def _on_error(err_msg):
             self.logMessage.emit(f"❌ Failed to create tag '{tag_name}' on '{repo_name_or_id}': {err_msg}")
             self.tagCreated.emit(str(repo_name_or_id), str(tag_name), False, str(err_msg))
 
-        return self._run_worker(
-            _work,
-            f"Tagging {repo_name_or_id}...",
-            on_success=_on_success,
-            on_error=_on_error
-        )
+        def _on_tag_finished(success, result):
+            self._is_tagging = False
+            self._tag_worker = None
+            self.isTaggingChanged.emit()
+            if success:
+                try:
+                    _on_success(result)
+                except Exception as exc:
+                    logger.error(f"Error in create_tag_async on_success callback: {exc}")
+            else:
+                err_msg = str(result or "Unknown error")
+                logger.error(f"[FAILED] Tagging failed: {err_msg}")
+                try:
+                    _on_error(err_msg)
+                except Exception as exc:
+                    logger.error(f"Error in create_tag_async on_error callback: {exc}")
+
+        self._is_tagging = True
+        self.isTaggingChanged.emit()
+
+        worker = TaskWorker(_work)
+        self._tag_worker = worker
+        worker.log_message.connect(self._on_worker_log)
+        worker.finished_task.connect(_on_tag_finished)
+        worker.start()
+        return worker
 
     @Slot(int, result=dict)
     @Slot(int, str, str, bool, bool, bool, str, int, str, bool, result="QVariantMap")
@@ -6028,7 +6182,7 @@ class DevOpsBackend(QObject):
         else:
             self.logMessage.emit(f"Report file does not exist: {path}. Please generate it first.")
 
-    def _run_worker(self, task_func, busy_msg="Working...", on_success=None, on_error=None):
+    def _run_worker(self, task_func, busy_msg="Working...", on_success=None, on_error=None, skip_full_refresh=False):
         logger.info(f"Starting background task: {busy_msg}")
         self.reset_auto_sync_timer()
         self._progress = 0
@@ -6037,9 +6191,46 @@ class DevOpsBackend(QObject):
         self._worker = TaskWorker(task_func)
         self._worker.progress.connect(self._on_worker_progress)
         self._worker.log_message.connect(self._on_worker_log)
-        self._worker.finished_task.connect(lambda success, result: self._on_worker_finished(success, result, on_success=on_success, on_error=on_error))
+        self._worker.finished_task.connect(
+            lambda success, result: self._on_worker_finished(
+                success,
+                result,
+                on_success=on_success,
+                on_error=on_error,
+                skip_full_refresh=skip_full_refresh,
+            )
+        )
         self._worker.start()
         return self._worker
+
+    def _run_release_doc_worker(self, task_func, label="Generating release document..."):
+        """Runs a release-document generation task on a dedicated worker independent of global background jobs."""
+        if getattr(self, "_is_generating_release_doc", False):
+            return None
+
+        logger.info(f"Starting release document task: {label}")
+        self._is_generating_release_doc = True
+        self.isGeneratingReleaseDocChanged.emit()
+
+        def _on_release_doc_finished(success, result):
+            self._is_generating_release_doc = False
+            self._release_doc_worker = None
+            self.isGeneratingReleaseDocChanged.emit()
+            if success:
+                msg = result if isinstance(result, str) and result else "Release document generated"
+                logger.info(f"[COMPLETED] {msg}")
+                self.logMessage.emit(f"✅ {msg}")
+            else:
+                err_text = str(result or "Unknown error")
+                logger.error(f"[FAILED] {err_text}")
+                self.logMessage.emit(f"❌ {err_text}")
+
+        worker = TaskWorker(task_func)
+        self._release_doc_worker = worker
+        worker.log_message.connect(self._on_worker_log)
+        worker.finished_task.connect(_on_release_doc_finished)
+        worker.start()
+        return worker
 
     def _on_worker_progress(self, percent, message):
         self._progress = percent
@@ -6051,19 +6242,27 @@ class DevOpsBackend(QObject):
     def _on_worker_log(self, msg):
         logger.info(msg)
 
-    def _on_worker_finished(self, success, result_msg, on_success=None, on_error=None):
+    def _on_worker_finished(self, success, result_msg, on_success=None, on_error=None, skip_full_refresh=False):
         self._progress = 100 if success else 0
         self.progressChanged.emit()
         self.reset_auto_sync_timer()
 
+        should_skip_refresh = skip_full_refresh or (
+            isinstance(result_msg, dict) and bool(result_msg.get("_skip_full_refresh"))
+        )
         if isinstance(result_msg, dict) and "work_items" in result_msg:
             self._apply_computed_cache_data(result_msg)
-        else:
+        elif not should_skip_refresh:
             self.refresh_all_data()
 
         if success:
             self._set_busy(False, "Ready")
-            log_text = result_msg if isinstance(result_msg, str) else "Completed successfully"
+            if isinstance(result_msg, str):
+                log_text = result_msg
+            elif isinstance(result_msg, dict) and result_msg.get("message"):
+                log_text = result_msg["message"]
+            else:
+                log_text = "Completed successfully"
             logger.info(f"[COMPLETED] {log_text}")
             if on_success:
                 try:
@@ -6352,6 +6551,10 @@ class DevOpsBackend(QObject):
             self._db_path = abs_path
             self._cache_db = AzureDevOpsCache(abs_path)
             self._stats["db_path"] = abs_path
+            self._selected_project = ""
+            self._project_id = ""
+            self._stats["project_name"] = ""
+            devops_helper.AZURE_PROJECT_ID = ""
             self._invalidate_all_db_property_caches()
 
             # Load project configuration stored in the database if available
@@ -6362,12 +6565,16 @@ class DevOpsBackend(QObject):
                 p_row = conn.execute("SELECT name FROM projects ORDER BY last_synced_at DESC LIMIT 1").fetchone()
                 if p_row and p_row["name"]:
                     devops_helper.AZURE_PROJECT_ID = p_row["name"]
+                    self._project_id = p_row["name"]
+                    self._selected_project = ""
                     self._stats["project_name"] = p_row["name"]
                 elif not self._stats.get("project_name"):
                     base_name = os.path.splitext(os.path.basename(abs_path))[0]
                     if base_name.startswith("tfs_cache_"):
                         p_name = base_name.replace("tfs_cache_", "")
                         devops_helper.AZURE_PROJECT_ID = p_name
+                        self._project_id = p_name
+                        self._selected_project = ""
                         self._stats["project_name"] = p_name
 
             cfg = self._prune_missing_database_references(persist=False)
@@ -6381,8 +6588,14 @@ class DevOpsBackend(QObject):
             cfg["recent_databases"] = recent_dbs[:10]
             _save_user_settings(cfg)
 
+            resolved_reports_dir = self._resolve_project_reports_dir()
+            self._reports_dir = os.path.normpath(resolved_reports_dir) if resolved_reports_dir else ""
+            devops_helper.BASE_FOLDER = self._reports_dir if self._reports_dir else utils.get_reports_dir()
+
             self.startup_load_async()
+            self.reportsDirChanged.emit()
             self.settingsChanged.emit()
+            self.migrationSettingsChanged.emit()
             self.statsChanged.emit()
             logger.info(f"Switched active database to: {abs_path} (Project: {self._stats['project_name']})")
             return True
@@ -9396,12 +9609,90 @@ class DevOpsBackend(QObject):
     # Milestone 1 & Path 1: Submodule URL Auditor & Local Backup Manager
     # -------------------------------------------------------------------------
 
+    def _get_migration_project_key(self) -> str:
+        """Returns the active project identifier (or normalized DB path fallback) for per-project migration settings."""
+        proj = str(getattr(self, "selectedProject", "") or getattr(self, "_project_id", "") or "").strip()
+        if proj:
+            return proj
+        db_path = getattr(self, "_db_path", "") or getattr(getattr(self, "_cache_db", None), "db_path", "") or ""
+        db_path_str = str(db_path).strip()
+        if db_path_str and db_path_str != ":memory:":
+            return os.path.normpath(os.path.abspath(db_path_str))
+        return ""
+
+    def _get_migration_setting(self, field_name: str, default=None):
+        """
+        Reads a Git-Mirror / Migration setting with per-project isolation:
+        1. Active project SQLite DB `project_config` (`_MIGRATION_SETTING_DB_KEYS[field_name]`)
+        2. `user_settings["migration_by_project"][proj_key][field_name]`
+        3. Legacy global `user_settings["migration"]` / root key ONLY when `migration_by_project` is absent/empty
+        4. Provided `default`.
+        """
+        db_key = self._MIGRATION_SETTING_DB_KEYS.get(field_name)
+        cache_db = getattr(self, "_cache_db", None)
+        if db_key and cache_db is not None:
+            try:
+                db_val = cache_db.get_config(db_key)
+                if db_val is not None:
+                    return db_val
+            except Exception:
+                pass
+
+        cfg = _load_user_settings() or {}
+        by_proj = cfg.get("migration_by_project") if isinstance(cfg.get("migration_by_project"), dict) else {}
+        proj_key = self._get_migration_project_key()
+        if proj_key and isinstance(by_proj.get(proj_key), dict):
+            proj_mig = by_proj[proj_key]
+            if field_name in proj_mig and proj_mig[field_name] is not None:
+                return proj_mig[field_name]
+
+        if not by_proj:
+            mig = cfg.get("migration") if isinstance(cfg.get("migration"), dict) else {}
+            if field_name in mig and mig[field_name] is not None:
+                return mig[field_name]
+            if field_name in cfg and cfg[field_name] is not None:
+                return cfg[field_name]
+
+        return default
+
+    def _set_migration_setting(self, field_name: str, value) -> None:
+        """Persists a Git-Mirror / Migration setting to the active project SQLite DB and per-project user settings."""
+        db_key = self._MIGRATION_SETTING_DB_KEYS.get(field_name)
+        cache_db = getattr(self, "_cache_db", None)
+        if db_key and cache_db is not None:
+            try:
+                if isinstance(value, bool):
+                    db_str = "true" if value else "false"
+                elif value is None:
+                    db_str = ""
+                else:
+                    db_str = str(value)
+                cache_db.set_config(db_key, db_str)
+            except Exception as e:
+                logger.warning("Failed to persist migration setting %s to project DB: %s", db_key, e)
+
+        try:
+            cfg = _load_user_settings() or {}
+            proj_key = self._get_migration_project_key()
+            if proj_key:
+                by_proj = dict(cfg.get("migration_by_project") or {}) if isinstance(cfg.get("migration_by_project"), dict) else {}
+                proj_mig = dict(by_proj.get(proj_key) or {}) if isinstance(by_proj.get(proj_key), dict) else {}
+                proj_mig[field_name] = value
+                by_proj[proj_key] = proj_mig
+                cfg["migration_by_project"] = by_proj
+            else:
+                mig = dict(cfg.get("migration") or {}) if isinstance(cfg.get("migration"), dict) else {}
+                mig[field_name] = value
+                cfg["migration"] = mig
+            _save_user_settings(cfg)
+        except Exception as e:
+            logger.warning("Failed to persist migration setting %s to user settings: %s", field_name, e)
+
     @Property(str, notify=migrationSettingsChanged)
     def backupMode(self) -> str:
         """Returns the configured Path 1 backup format mode ('worktree', 'mirror', or 'both')."""
-        cfg = _load_user_settings()
-        mig = cfg.get("migration") if isinstance(cfg.get("migration"), dict) else {}
-        mode = str(mig.get("backup_mode") or cfg.get("backup_mode") or "both").lower()
+        raw = self._get_migration_setting("backup_mode", "both")
+        mode = str(raw or "both").strip().lower()
         return mode if mode in ("worktree", "mirror", "both") else "both"
 
     @backupMode.setter
@@ -9409,28 +9700,22 @@ class DevOpsBackend(QObject):
         clean_mode = str(value or "both").strip().lower()
         if clean_mode not in ("worktree", "mirror", "both"):
             clean_mode = "both"
-        cfg = _load_user_settings()
-        mig = dict(cfg.get("migration") or {})
-        mig["backup_mode"] = clean_mode
-        cfg["migration"] = mig
-        _save_user_settings(cfg)
+        self._set_migration_setting("backup_mode", clean_mode)
         self.migrationSettingsChanged.emit()
 
     @Property(str, notify=migrationSettingsChanged)
     def backupTargetDir(self) -> str:
         """Returns the configured local backup target directory for Path 1."""
-        cfg = _load_user_settings()
-        mig = cfg.get("migration") if isinstance(cfg.get("migration"), dict) else {}
-        return str(mig.get("backup_target_dir") or cfg.get("backup_target_dir") or os.path.join(self.reportsDir, "backup"))
+        raw = self._get_migration_setting("backup_target_dir", "")
+        clean = str(raw or "").strip()
+        if clean:
+            return clean
+        return os.path.join(self.reportsDir, "backup")
 
     @backupTargetDir.setter
     def backupTargetDir(self, value: str):
         clean_dir = str(value or "").strip()
-        cfg = _load_user_settings()
-        mig = dict(cfg.get("migration") or {})
-        mig["backup_target_dir"] = clean_dir
-        cfg["migration"] = mig
-        _save_user_settings(cfg)
+        self._set_migration_setting("backup_target_dir", clean_dir)
         if clean_dir:
             try:
                 self.configureGitSafeDirectory(clean_dir)
@@ -9469,15 +9754,8 @@ class DevOpsBackend(QObject):
         Returns the configured per-step Git timeout in minutes for repository backup/sync.
         `0` means unlimited (no timeout). Defaults to `60` minutes.
         """
-        cfg = _load_user_settings()
-        mig = cfg.get("migration") if isinstance(cfg.get("migration"), dict) else {}
-        raw_val = mig.get("git_timeout_minutes")
-        if raw_val is None and getattr(self, "_cache_db", None):
-            try:
-                raw_val = self._cache_db.get_config("BACKUP_GIT_TIMEOUT_MINUTES")
-            except Exception:
-                raw_val = None
-        if raw_val is None:
+        raw_val = self._get_migration_setting("git_timeout_minutes", None)
+        if raw_val is None or str(raw_val).strip() == "":
             return 60
         try:
             val = int(raw_val)
@@ -9495,16 +9773,7 @@ class DevOpsBackend(QObject):
             val = max(0, int(minutes))
         except (ValueError, TypeError):
             val = 60
-        cfg = _load_user_settings()
-        mig = dict(cfg.get("migration") or {})
-        mig["git_timeout_minutes"] = val
-        cfg["migration"] = mig
-        _save_user_settings(cfg)
-        if getattr(self, "_cache_db", None):
-            try:
-                self._cache_db.set_config("BACKUP_GIT_TIMEOUT_MINUTES", str(val))
-            except Exception:
-                pass
+        self._set_migration_setting("git_timeout_minutes", val)
         self.migrationSettingsChanged.emit()
 
     @Slot(result="QVariantList")
@@ -9531,15 +9800,31 @@ class DevOpsBackend(QObject):
             by_id = {r["repo_id"]: dict(r) for r in (rows or []) if r.get("repo_id")}
             proj = getattr(self, "selectedProject", "") or getattr(devops_helper, "AZURE_PROJECT_ID", "") or ""
             with self._cache_db._connection() as conn:
+                disabled_rows = conn.execute(
+                    "SELECT id, name FROM repositories WHERE is_disabled = 1"
+                ).fetchall()
+                disabled_ids = {str(dr["id"]) for dr in disabled_rows if dr["id"]}
+                disabled_names = {str(dr["name"] or "").lower() for dr in disabled_rows if dr["name"]}
+
+                for rid in list(by_id.keys()):
+                    entry = by_id[rid]
+                    rname_lower = str(entry.get("repo_name") or "").lower()
+                    if str(rid) in disabled_ids or (rname_lower and rname_lower in disabled_names):
+                        by_id.pop(rid, None)
+
                 repo_rows = conn.execute(
                     "SELECT id, name, project_id FROM repositories WHERE is_disabled = 0 ORDER BY name"
                 ).fetchall()
                 for rr in repo_rows:
                     rid = rr["id"]
+                    rname = rr["name"] or ""
+                    if "CANCEL" in rname or "DEPRECATE" in rname:
+                        by_id.pop(rid, None)
+                        continue
                     if rid and rid not in by_id:
                         by_id[rid] = {
                             "repo_id": rid,
-                            "repo_name": rr["name"],
+                            "repo_name": rname,
                             "project_id": rr["project_id"] or proj,
                             "backup_mode": self.backupMode,
                             "local_mirror_path": "",
@@ -9738,9 +10023,11 @@ class DevOpsBackend(QObject):
                 git_timeout_seconds=timeout_sec,
             )
             single_res = mgr.backup_single_repository(repo_dict, force=bool(force))
-            ok_cnt = 1 if single_res.get("status") == "OK" else 0
-            warn_cnt = 1 if single_res.get("status") == "SUBMODULE_WARN" else 0
-            fail_cnt = 1 if single_res.get("status") not in ("OK", "SUBMODULE_WARN") else 0
+            st = single_res.get("status")
+            ok_cnt = 1 if st == "OK" else 0
+            warn_cnt = 1 if st == "SUBMODULE_WARN" else 0
+            skipped_disabled = st == "SKIPPED_DISABLED"
+            fail_cnt = 0 if st in ("OK", "SUBMODULE_WARN", "SKIPPED_DISABLED") else 1
             return {
                 "project_id": proj,
                 "backup_mode": resolved_mode,
@@ -9750,6 +10037,7 @@ class DevOpsBackend(QObject):
                 "ok_count": ok_cnt,
                 "submodule_warning_count": warn_cnt,
                 "failed_count": fail_cnt,
+                "skipped_disabled": skipped_disabled,
                 "repositories": [single_res],
             }
 
@@ -9789,11 +10077,13 @@ class DevOpsBackend(QObject):
         }
 
         def _task(progress_callback=None, cancel_token=None):
-            target_repos = [
-                self._resolve_repo_dict_for_backup(rid, db=db, handler=handler, proj=proj)
-                for rid in sorted(non_ok_ids)
-                if rid
-            ]
+            target_repos = []
+            for rid in sorted(non_ok_ids):
+                if not rid:
+                    continue
+                r_dict = self._resolve_repo_dict_for_backup(rid, db=db, handler=handler, proj=proj)
+                if r_dict and not r_dict.get("isDisabled") and not r_dict.get("is_disabled"):
+                    target_repos.append(r_dict)
             mgr = LocalBackupManager(
                 target_dir=resolved_dir,
                 mode=resolved_mode,
@@ -9824,57 +10114,47 @@ class DevOpsBackend(QObject):
     @Property(str, notify=migrationSettingsChanged)
     def forgejoUrl(self) -> str:
         """Returns the configured local Forgejo server URL for Path 2 standby."""
-        cfg = _load_user_settings()
-        mig = cfg.get("migration") if isinstance(cfg.get("migration"), dict) else {}
-        return str(mig.get("forgejo_url") or cfg.get("forgejo_url") or "")
+        raw = self._get_migration_setting("forgejo_url", "")
+        return str(raw or "").strip().rstrip("/")
 
     @forgejoUrl.setter
     def forgejoUrl(self, value: str):
-        cfg = _load_user_settings()
-        mig = dict(cfg.get("migration") or {})
-        mig["forgejo_url"] = str(value or "").strip().rstrip("/")
-        cfg["migration"] = mig
-        _save_user_settings(cfg)
+        clean_url = str(value or "").strip().rstrip("/")
+        self._set_migration_setting("forgejo_url", clean_url)
         self.migrationSettingsChanged.emit()
 
     @Property(str, notify=migrationSettingsChanged)
     def forgejoToken(self) -> str:
         """Returns the configured Forgejo API token for Path 2 standby."""
-        cfg = _load_user_settings()
-        mig = cfg.get("migration") if isinstance(cfg.get("migration"), dict) else {}
-        return str(mig.get("forgejo_token") or cfg.get("forgejo_token") or "")
+        raw = self._get_migration_setting("forgejo_token", "")
+        return str(raw or "").strip()
 
     @forgejoToken.setter
     def forgejoToken(self, value: str):
-        cfg = _load_user_settings()
-        mig = dict(cfg.get("migration") or {})
-        mig["forgejo_token"] = str(value or "").strip()
-        cfg["migration"] = mig
-        _save_user_settings(cfg)
+        clean_token = str(value or "").strip()
+        self._set_migration_setting("forgejo_token", clean_token)
         self.migrationSettingsChanged.emit()
 
     @Property(str, notify=migrationSettingsChanged)
     def forgejoOrg(self) -> str:
         """Returns the target Forgejo Organization name (defaults to selected project)."""
-        cfg = _load_user_settings()
-        mig = cfg.get("migration") if isinstance(cfg.get("migration"), dict) else {}
-        return str(mig.get("forgejo_org") or cfg.get("forgejo_org") or self.selectedProject or "")
+        raw = self._get_migration_setting("forgejo_org", "")
+        clean = str(raw or "").strip()
+        if clean:
+            return clean
+        return str(self.selectedProject or "").strip()
 
     @forgejoOrg.setter
     def forgejoOrg(self, value: str):
-        cfg = _load_user_settings()
-        mig = dict(cfg.get("migration") or {})
-        mig["forgejo_org"] = str(value or "").strip()
-        cfg["migration"] = mig
-        _save_user_settings(cfg)
+        clean_org = str(value or "").strip()
+        self._set_migration_setting("forgejo_org", clean_org)
         self.migrationSettingsChanged.emit()
 
     @Property(str, notify=migrationSettingsChanged)
     def forgejoStrategy(self) -> str:
         """Returns the configured Forgejo standby strategy ('push' or 'pull_mirror')."""
-        cfg = _load_user_settings()
-        mig = cfg.get("migration") if isinstance(cfg.get("migration"), dict) else {}
-        s = str(mig.get("forgejo_strategy") or "push").strip().lower()
+        raw = self._get_migration_setting("forgejo_strategy", "push")
+        s = str(raw or "push").strip().lower()
         return s if s in ("push", "pull_mirror") else "push"
 
     @forgejoStrategy.setter
@@ -9882,27 +10162,22 @@ class DevOpsBackend(QObject):
         clean_s = str(value or "push").strip().lower()
         if clean_s not in ("push", "pull_mirror"):
             clean_s = "push"
-        cfg = _load_user_settings()
-        mig = dict(cfg.get("migration") or {})
-        mig["forgejo_strategy"] = clean_s
-        cfg["migration"] = mig
-        _save_user_settings(cfg)
+        self._set_migration_setting("forgejo_strategy", clean_s)
         self.migrationSettingsChanged.emit()
 
     @Property(bool, notify=migrationSettingsChanged)
     def autoStandbySync(self) -> bool:
         """Returns whether incremental local backup / Forgejo sync runs automatically after scheduled sync."""
-        cfg = _load_user_settings()
-        mig = cfg.get("migration") if isinstance(cfg.get("migration"), dict) else {}
-        return bool(mig.get("auto_standby_sync", False))
+        raw = self._get_migration_setting("auto_standby_sync", False)
+        if isinstance(raw, bool):
+            return raw
+        if isinstance(raw, (int, float)):
+            return bool(raw)
+        return str(raw or "").strip().lower() in ("true", "1", "yes", "on")
 
     @autoStandbySync.setter
     def autoStandbySync(self, value: bool):
-        cfg = _load_user_settings()
-        mig = dict(cfg.get("migration") or {})
-        mig["auto_standby_sync"] = bool(value)
-        cfg["migration"] = mig
-        _save_user_settings(cfg)
+        self._set_migration_setting("auto_standby_sync", bool(value))
         self.migrationSettingsChanged.emit()
 
     @Slot(str, str, result="QVariantMap")
@@ -10024,8 +10299,10 @@ class DevOpsBackend(QObject):
                 local_backup_mgr=local_backup_mgr,
                 force=bool(force),
             )
-            ok_cnt = 1 if single_res.get("status") == "OK" else 0
-            fail_cnt = 0 if ok_cnt == 1 else 1
+            st = single_res.get("status")
+            ok_cnt = 1 if st == "OK" else 0
+            skipped_disabled = st == "SKIPPED_DISABLED"
+            fail_cnt = 0 if (ok_cnt == 1 or skipped_disabled) else 1
             return {
                 "project_id": proj,
                 "forgejo_url": resolved_url,
@@ -10035,6 +10312,7 @@ class DevOpsBackend(QObject):
                 "total_repositories": 1,
                 "ok_count": ok_cnt,
                 "failed_count": fail_cnt,
+                "skipped_disabled": skipped_disabled,
                 "repositories": [single_res],
             }
 

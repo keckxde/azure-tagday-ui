@@ -129,32 +129,57 @@ def GetEnvVariable(name, default=None, prefer_env=False):
         if isinstance(cfg, dict):
             # Check active SQLite database project_config first
             db_p = cfg.get("db_path")
+            db_reports_explicitly_empty = False
             if db_p and os.path.exists(db_p):
                 from azure.azure_db import AzureDevOpsCache
                 db = AzureDevOpsCache(db_p)
                 val = db.get_config(name)
                 if val is not None and val != "":
                     return val
+                if name in ("REPORTS_DIR", "BASE_FOLDER"):
+                    r_val = db.get_config("REPORTS_DIR")
+                    if r_val is None:
+                        r_val = db.get_config("reports_dir")
+                    if r_val == "":
+                        db_reports_explicitly_empty = True
+                    elif r_val is not None:
+                        return r_val
                 if name in ("AZURE_PROJECT_ID", "PROJECT_NAME"):
                     with db._connection() as conn:
                         p_row = conn.execute("SELECT name FROM projects ORDER BY last_synced_at DESC LIMIT 1").fetchone()
                         if p_row and p_row["name"]:
                             return p_row["name"]
 
-            mapping = {
-                "AZURE_BASE_URL": cfg.get("tfs_url"),
-                "AZURE_COLLECTION": cfg.get("collection"),
-                "AZURE_PERSONAL_ACCESS_TOKEN": cfg.get("pat"),
-                "AZURE_PROJECT_ID": cfg.get("project_id") or cfg.get("project_name"),
-                "AZURE_TEAM": cfg.get("team") or cfg.get("tfs_team_name"),
-                "WORK_ITEM_DEADLINE_FIELD": cfg.get("custom_deadline_field"),
-                "REPORTS_DIR": cfg.get("reports_dir") or cfg.get("base_folder"),
-                "BASE_FOLDER": cfg.get("reports_dir") or cfg.get("base_folder"),
-            }
-            if mapping.get(name):
-                return mapping[name]
-            if name in cfg and cfg[name] is not None and cfg[name] != "":
-                return str(cfg[name])
+            reports_by_proj = (
+                cfg.get("reports_dir_by_project")
+                if isinstance(cfg.get("reports_dir_by_project"), dict)
+                else {}
+            )
+            proj_key = str(cfg.get("project_name") or cfg.get("project_id") or "").strip()
+            if name in ("REPORTS_DIR", "BASE_FOLDER"):
+                if db_reports_explicitly_empty:
+                    reports_val = ""
+                elif proj_key and proj_key in reports_by_proj and reports_by_proj[proj_key] is not None:
+                    reports_val = str(reports_by_proj[proj_key] or "").strip()
+                elif not reports_by_proj:
+                    reports_val = cfg.get("reports_dir") or cfg.get("base_folder")
+                else:
+                    reports_val = ""
+                if reports_val:
+                    return reports_val
+            else:
+                mapping = {
+                    "AZURE_BASE_URL": cfg.get("tfs_url"),
+                    "AZURE_COLLECTION": cfg.get("collection"),
+                    "AZURE_PERSONAL_ACCESS_TOKEN": cfg.get("pat"),
+                    "AZURE_PROJECT_ID": cfg.get("project_id") or cfg.get("project_name"),
+                    "AZURE_TEAM": cfg.get("team") or cfg.get("tfs_team_name"),
+                    "WORK_ITEM_DEADLINE_FIELD": cfg.get("custom_deadline_field"),
+                }
+                if mapping.get(name):
+                    return mapping[name]
+                if name in cfg and cfg[name] is not None and cfg[name] != "":
+                    return str(cfg[name])
     except Exception:
         pass
 

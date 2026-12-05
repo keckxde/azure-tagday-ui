@@ -99,6 +99,179 @@ def _strip_git_suffix(repo_name: str) -> str:
     return cleaned
 
 
+def _parse_disabled_flag(val: Any) -> Optional[bool]:
+    """Parses boolean, numeric, or string representations of an `isDisabled` flag."""
+    if val is None:
+        return None
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)):
+        return val != 0
+    if isinstance(val, str):
+        return val.strip().lower() in ("1", "true", "yes")
+    return bool(val)
+
+
+def _is_repo_disabled(repo: Optional[Dict[str, Any]], cache_db=None) -> bool:
+    """
+    Returns True if a repository dictionary (or its cached SQLite record) indicates
+    that the repository is disabled in Azure DevOps / TFS.
+    """
+    if not isinstance(repo, dict):
+        return False
+
+    explicit_flags: List[bool] = []
+    for key in ("isDisabled", "is_disabled"):
+        if key in repo and repo[key] is not None:
+            parsed = _parse_disabled_flag(repo[key])
+            if parsed is not None:
+                explicit_flags.append(parsed)
+
+    if any(explicit_flags):
+        return True
+
+    raw_json = repo.get("raw_json")
+    if raw_json:
+        raw_d = None
+        if isinstance(raw_json, dict):
+            raw_d = raw_json
+        elif isinstance(raw_json, str):
+            try:
+                parsed_json = json.loads(raw_json)
+                if isinstance(parsed_json, dict):
+                    raw_d = parsed_json
+            except Exception:
+                raw_d = None
+        if isinstance(raw_d, dict):
+            for key in ("isDisabled", "is_disabled"):
+                if key in raw_d and raw_d[key] is not None:
+                    parsed = _parse_disabled_flag(raw_d[key])
+                    if parsed is not None:
+                        explicit_flags.append(parsed)
+            if any(explicit_flags):
+                return True
+
+    if explicit_flags:
+        return False
+
+    if cache_db is not None and hasattr(cache_db, "_connection"):
+        repo_id = str(repo.get("id") or "")
+        repo_name = str(repo.get("name") or "")
+        if repo_id or repo_name:
+            try:
+                with cache_db._connection() as conn:
+                    row = conn.execute(
+                        "SELECT is_disabled FROM repositories WHERE id = ? OR LOWER(name) = LOWER(?) LIMIT 1",
+                        (repo_id, repo_name),
+                    ).fetchone()
+                    if row is not None:
+                        return bool(row["is_disabled"])
+            except Exception:
+                pass
+
+    return False
+
+
+def _sync_disabled_flags_to_cache(cache_db, raw_repos: Iterable[Dict[str, Any]]) -> None:
+    """
+    Updates `repositories.is_disabled` in SQLite from freshly fetched live repository
+    metadata inside a single transaction.
+    """
+    if not cache_db or not hasattr(cache_db, "_connection") or not raw_repos:
+        return
+    try:
+        updates = [
+            (1 if _is_repo_disabled(r) else 0, str(r["id"]))
+            for r in raw_repos
+            if isinstance(r, dict) and r.get("id")
+        ]
+        if not updates:
+            return
+        with cache_db._connection() as conn:
+            conn.executemany(
+                "UPDATE repositories SET is_disabled = ? WHERE id = ?",
+                updates,
+            )
+    except Exception as exc:
+        logger.debug("Could not sync repository disabled flags to cache: %s", exc)
+
+
+def _resolve_active_repositories(
+    repos: Optional[List[Dict[str, Any]]],
+    info_handler=None,
+    project_id: str = "",
+    cache_db=None,
+    fallback_log_label: str = "backup",
+) -> Tuple[List[Dict[str, Any]], List[str]]:
+    """
+    Loads active (non-disabled, non-CANCEL/DEPRECATE) repositories from `repos`,
+    live `info_handler`, or `cache_db` fallback, and returns `(active_repos, disabled_names)`.
+    """
+    disabled_names: List[str] = []
+
+    if repos is None:
+        if info_handler and project_id:
+            try:
+                raw_repos = info_handler.get_repositories(project_id)
+                _sync_disabled_flags_to_cache(cache_db, raw_repos)
+                filtered_live: List[Dict[str, Any]] = []
+                for r in raw_repos:
+                    r_name = str(r.get("name") or r.get("id") or "")
+                    if _is_repo_disabled(r):
+                        if r_name:
+                            disabled_names.append(r_name)
+                        continue
+                    if "CANCEL" in r_name or "DEPRECATE" in r_name:
+                        continue
+                    filtered_live.append(r)
+                repos = filtered_live
+            except Exception as e:
+                logger.warning("Falling back to cached repository list for %s: %s", fallback_log_label, e)
+
+        if repos is None and cache_db:
+            with cache_db._connection() as conn:
+                rows = conn.execute(
+                    "SELECT id, name, default_branch, web_url, last_push_id, raw_json FROM repositories WHERE is_disabled = 0 ORDER BY name"
+                ).fetchall()
+                repos = []
+                for r in rows:
+                    raw_d: Dict[str, Any] = {}
+                    if r["raw_json"]:
+                        try:
+                            parsed = json.loads(r["raw_json"])
+                            if isinstance(parsed, dict):
+                                raw_d = parsed
+                        except Exception:
+                            raw_d = {}
+                    r_name = str(r["name"] or "")
+                    if _is_repo_disabled(raw_d):
+                        if r_name:
+                            disabled_names.append(r_name)
+                        continue
+                    if "CANCEL" in r_name or "DEPRECATE" in r_name:
+                        continue
+                    repos.append({
+                        "id": r["id"],
+                        "name": r["name"],
+                        "defaultBranch": r["default_branch"],
+                        "webUrl": r["web_url"] or raw_d.get("remoteUrl") or raw_d.get("webUrl") or "",
+                        "remoteUrl": raw_d.get("remoteUrl") or r["web_url"] or "",
+                        "last_push_id": r["last_push_id"],
+                        "isDisabled": False,
+                    })
+
+    active_repos: List[Dict[str, Any]] = []
+    for r in (repos or []):
+        if _is_repo_disabled(r, cache_db=cache_db):
+            r_name = str((r or {}).get("name") or (r or {}).get("id") or "")
+            if r_name and r_name not in disabled_names:
+                disabled_names.append(r_name)
+            continue
+        active_repos.append(r)
+
+    return active_repos, disabled_names
+
+
 def classify_submodule_url(
     url: str,
     parent_repo_name: str = "",
@@ -457,36 +630,18 @@ class SubmoduleAuditor:
         """
         tfs_base_url = getattr(self.info_handler, "url", "") if self.info_handler else ""
 
-        if repos is None:
-            if self.info_handler and self.project_id:
-                try:
-                    raw_repos = self.info_handler.get_repositories(self.project_id)
-                    repos = [
-                        r for r in raw_repos
-                        if not r.get("isDisabled", False)
-                        and "CANCEL" not in r.get("name", "")
-                        and "DEPRECATE" not in r.get("name", "")
-                    ]
-                except Exception as e:
-                    logger.warning("Could not fetch live repositories for submodule audit, falling back to cache: %s", e)
-
-            if repos is None and self.cache_db:
-                with self.cache_db._connection() as conn:
-                    rows = conn.execute(
-                        "SELECT id, name, default_branch, web_url, is_disabled FROM repositories WHERE is_disabled = 0 ORDER BY name"
-                    ).fetchall()
-                    repos = [
-                        {
-                            "id": r["id"],
-                            "name": r["name"],
-                            "defaultBranch": r["default_branch"],
-                            "webUrl": r["web_url"],
-                            "isDisabled": bool(r["is_disabled"]),
-                        }
-                        for r in rows
-                    ]
-
-        repos = list(repos or [])
+        repos, disabled_names = _resolve_active_repositories(
+            repos=repos,
+            info_handler=self.info_handler,
+            project_id=self.project_id,
+            cache_db=self.cache_db,
+            fallback_log_label="submodule audit",
+        )
+        if disabled_names:
+            logger.info(
+                "⏭️ Ignoring %d disabled repository(ies) for submodule audit: %s",
+                len(disabled_names), ", ".join(disabled_names),
+            )
         known_repo_names = [r.get("name", "") for r in repos if r.get("name")]
         total = len(repos)
         logger.info("🔍 Scanning .gitmodules across %d repositories in project '%s'...", total, self.project_id or "default")
@@ -967,6 +1122,26 @@ def extract_dubious_ownership_paths(stderr_text: str) -> List[str]:
     return found
 
 
+def _hidden_subprocess_kwargs() -> Dict[str, Any]:
+    """
+    Returns subprocess keyword arguments that guarantee Git commands execute
+    silently in the background without opening a visible terminal/console window
+    (critical on Windows GUI / PyInstaller builds with console=False).
+    """
+    kwargs: Dict[str, Any] = {
+        "stdin": subprocess.DEVNULL,
+    }
+    if os.name == "nt":
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        startupinfo_cls = getattr(subprocess, "STARTUPINFO", None)
+        if startupinfo_cls is not None:
+            si = startupinfo_cls()
+            si.dwFlags |= getattr(subprocess, "STARTF_USESHOWWINDOW", 0x00000001)
+            si.wShowWindow = getattr(subprocess, "SW_HIDE", 0)
+            kwargs["startupinfo"] = si
+    return kwargs
+
+
 def ensure_git_safe_directories(
     paths: Iterable[str],
     git_executable: str = "git",
@@ -994,6 +1169,7 @@ def ensure_git_safe_directories(
             text=True,
             timeout=15,
             check=False,
+            **_hidden_subprocess_kwargs(),
         )
         if res.returncode == 0 and res.stdout:
             for line in res.stdout.splitlines():
@@ -1024,6 +1200,7 @@ def ensure_git_safe_directories(
                 text=True,
                 timeout=15,
                 check=False,
+                **_hidden_subprocess_kwargs(),
             )
             if add_res.returncode == 0:
                 existing.add(entry)
@@ -1204,6 +1381,7 @@ class LocalBackupManager:
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
+                **_hidden_subprocess_kwargs(),
             )
         except Exception as exc:
             return subprocess.CompletedProcess(
@@ -1334,6 +1512,21 @@ class LocalBackupManager:
         """
         repo_id = str(repo.get("id") or repo.get("name") or "")
         repo_name = str(repo.get("name") or repo_id)
+        if _is_repo_disabled(repo, cache_db=self.cache_db):
+            logger.info("⏭️ Skipping disabled repository '%s' for git mirroring.", repo_name)
+            return {
+                "repo_id": repo_id,
+                "repo_name": repo_name,
+                "mode": self.mode,
+                "status": "SKIPPED_DISABLED",
+                "action": "SKIPPED_DISABLED",
+                "mirror_path": "",
+                "worktree_path": "",
+                "head_commit": "",
+                "submodules_ok": True,
+                "submodule_details": [],
+                "error": "",
+            }
         clone_url = self._resolve_repo_clone_url(repo)
         remote_push_id = repo.get("last_push_id") or repo.get("lastPushId")
 
@@ -1640,42 +1833,18 @@ class LocalBackupManager:
         """
         os.makedirs(self.target_dir, exist_ok=True)
 
-        if repos is None:
-            if self.info_handler and self.project_id:
-                try:
-                    raw_repos = self.info_handler.get_repositories(self.project_id)
-                    repos = [
-                        r for r in raw_repos
-                        if not r.get("isDisabled", False)
-                        and "CANCEL" not in r.get("name", "")
-                        and "DEPRECATE" not in r.get("name", "")
-                    ]
-                except Exception as e:
-                    logger.warning("Falling back to cached repository list for backup: %s", e)
-
-            if repos is None and self.cache_db:
-                with self.cache_db._connection() as conn:
-                    rows = conn.execute(
-                        "SELECT id, name, default_branch, web_url, last_push_id, raw_json FROM repositories WHERE is_disabled = 0 ORDER BY name"
-                    ).fetchall()
-                    repos = []
-                    for r in rows:
-                        raw_d = {}
-                        if r["raw_json"]:
-                            try:
-                                raw_d = json.loads(r["raw_json"])
-                            except Exception:
-                                raw_d = {}
-                        repos.append({
-                            "id": r["id"],
-                            "name": r["name"],
-                            "defaultBranch": r["default_branch"],
-                            "webUrl": r["web_url"] or raw_d.get("remoteUrl") or raw_d.get("webUrl") or "",
-                            "remoteUrl": raw_d.get("remoteUrl") or r["web_url"] or "",
-                            "last_push_id": r["last_push_id"],
-                        })
-
-        repos = list(repos or [])
+        repos, disabled_names = _resolve_active_repositories(
+            repos=repos,
+            info_handler=self.info_handler,
+            project_id=self.project_id,
+            cache_db=self.cache_db,
+            fallback_log_label="backup",
+        )
+        if disabled_names:
+            logger.info(
+                "⏭️ Ignoring %d disabled repository(ies) for git mirroring: %s",
+                len(disabled_names), ", ".join(disabled_names),
+            )
 
         # Build submodule dependency map from cache_db if not explicitly provided
         if submodule_map is None and self.cache_db:
@@ -1808,6 +1977,9 @@ class LocalBackupManager:
                     "⚠️ [%d/%d] '%s' backed up with submodule warning [HEAD=%s]: %s",
                     idx, total, r_name, short_sha, res.get("error"),
                 )
+            elif st == "SKIPPED_DISABLED":
+                skipped_count += 1
+                logger.info("⏭️ [%d/%d] '%s' skipped (disabled repository)", idx, total, r_name)
             else:
                 failed_count += 1
                 logger.error(
@@ -1827,6 +1999,7 @@ class LocalBackupManager:
             "total_repositories": total,
             "ok_count": ok_count,
             "skipped_up_to_date_count": skipped_count,
+            "ignored_disabled_count": len(disabled_names),
             "submodule_warning_count": warn_count,
             "failed_count": failed_count,
             "sqlite_snapshot_path": snapshot_path or "",
@@ -2142,6 +2315,7 @@ class ForgejoStandbySyncManager:
             text=True,
             timeout=30,
             check=False,
+            **_hidden_subprocess_kwargs(),
         )
         if not (ref_check.stdout or "").strip():
             return subprocess.CompletedProcess(
@@ -2179,6 +2353,7 @@ class ForgejoStandbySyncManager:
                 text=True,
                 timeout=self.git_timeout_seconds,
                 check=False,
+                **_hidden_subprocess_kwargs(),
             )
         except subprocess.TimeoutExpired as te:
             return subprocess.CompletedProcess(
@@ -2200,8 +2375,21 @@ class ForgejoStandbySyncManager:
         repo_id = str(repo.get("id") or repo.get("name") or "")
         repo_name = str(repo.get("name") or repo_id)
         default_branch = str(repo.get("defaultBranch") or repo.get("default_branch") or "dev").replace("refs/heads/", "")
-        is_disabled = bool(repo.get("isDisabled") or repo.get("is_disabled"))
         now_iso = datetime.now(timezone.utc).isoformat()
+        if _is_repo_disabled(repo, cache_db=self.cache_db):
+            logger.info("⏭️ Skipping disabled repository '%s' for Forgejo mirroring.", repo_name)
+            return {
+                "repo_id": repo_id,
+                "repo_name": repo_name,
+                "org_name": self.org_name,
+                "strategy": self.strategy,
+                "forgejo_repo_url": "",
+                "status": "SKIPPED_DISABLED",
+                "action": "SKIPPED_DISABLED",
+                "synced_at": now_iso,
+                "error": "",
+            }
+        is_disabled = False
 
         forgejo_repo_web_url = f"{self.forgejo.url}/{urllib.parse.quote(self.org_name)}/{urllib.parse.quote(repo_name)}"
         forgejo_clone_url = repo.get("forgejoCloneUrl") or f"{forgejo_repo_web_url}.git"
@@ -2330,43 +2518,18 @@ class ForgejoStandbySyncManager:
                 git_timeout_seconds=self.git_timeout_seconds,
             )
 
-        if repos is None:
-            if self.info_handler and self.project_id:
-                try:
-                    raw_repos = self.info_handler.get_repositories(self.project_id)
-                    repos = [
-                        r for r in raw_repos
-                        if not r.get("isDisabled", False)
-                        and "CANCEL" not in r.get("name", "")
-                        and "DEPRECATE" not in r.get("name", "")
-                    ]
-                except Exception as e:
-                    logger.warning("Falling back to cached repository list for Forgejo sync: %s", e)
-
-            if repos is None and self.cache_db:
-                with self.cache_db._connection() as conn:
-                    rows = conn.execute(
-                        "SELECT id, name, default_branch, web_url, last_push_id, is_disabled, raw_json FROM repositories WHERE is_disabled = 0 ORDER BY name"
-                    ).fetchall()
-                    repos = []
-                    for r in rows:
-                        raw_d = {}
-                        if r["raw_json"]:
-                            try:
-                                raw_d = json.loads(r["raw_json"])
-                            except Exception:
-                                raw_d = {}
-                        repos.append({
-                            "id": r["id"],
-                            "name": r["name"],
-                            "defaultBranch": r["default_branch"],
-                            "webUrl": r["web_url"] or raw_d.get("remoteUrl") or "",
-                            "remoteUrl": raw_d.get("remoteUrl") or r["web_url"] or "",
-                            "last_push_id": r["last_push_id"],
-                            "isDisabled": bool(r["is_disabled"]),
-                        })
-
-        repos = list(repos or [])
+        repos, disabled_names = _resolve_active_repositories(
+            repos=repos,
+            info_handler=self.info_handler,
+            project_id=self.project_id,
+            cache_db=self.cache_db,
+            fallback_log_label="Forgejo sync",
+        )
+        if disabled_names:
+            logger.info(
+                "⏭️ Ignoring %d disabled repository(ies) for Forgejo mirroring: %s",
+                len(disabled_names), ", ".join(disabled_names),
+            )
 
         if submodule_map is None and self.cache_db:
             submodule_map = {}
@@ -2449,6 +2612,7 @@ class ForgejoStandbySyncManager:
             "total_repositories": total,
             "ok_count": ok_count,
             "failed_count": failed_count,
+            "ignored_disabled_count": len(disabled_names),
             "repositories": results,
         }
 

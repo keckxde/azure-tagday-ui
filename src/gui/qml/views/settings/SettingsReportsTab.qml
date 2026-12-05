@@ -8,6 +8,27 @@ ColumnLayout {
     Layout.fillWidth: true
     spacing: 16
 
+    function syncReportsDirInput() {
+        if (!backend || typeof reportsDirInput === "undefined" || !reportsDirInput) return;
+        if (reportsDirInput.activeFocus) return;
+        var desired = backend.reportsDir || backend.effectiveReportsDir || "";
+        if (reportsDirInput.text !== desired) {
+            reportsDirInput.text = desired;
+        }
+    }
+
+    Component.onCompleted: syncReportsDirInput()
+
+    Connections {
+        target: backend
+        function onReportsDirChanged() {
+            tabRoot.syncReportsDirInput();
+        }
+        function onSettingsChanged() {
+            tabRoot.syncReportsDirInput();
+        }
+    }
+
     // ==========================================
     // Reports Target & Baseline Directory Card
     // ==========================================
