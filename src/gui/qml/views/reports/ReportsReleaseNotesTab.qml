@@ -35,8 +35,8 @@ import "../../components"
                     }
 
                     Button {
-                        text: "Generate Release Notes"
-                        enabled: backend ? !backend.isBusy : false
+                        text: (backend && backend.isGeneratingReleaseDoc) ? "Generating..." : "Generate Release Notes"
+                        enabled: backend ? !backend.isGeneratingReleaseDoc : false
                         font.weight: Font.DemiBold
                         font.pixelSize: 12
                         contentItem: Text {

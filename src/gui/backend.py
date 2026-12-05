@@ -81,6 +81,7 @@ class DevOpsBackend(QObject):
     progressChanged = Signal()
     connectionLost = Signal(str)            # error description on repository server disconnect
     isTaggingChanged = Signal()
+    isGeneratingReleaseDocChanged = Signal()
     tagCreated = Signal(str, str, bool, str) # repo_name, tag_name, success, message
     reportsDirChanged = Signal()
     teamMotivationChanged = Signal()
@@ -123,10 +124,12 @@ class DevOpsBackend(QObject):
         super().__init__(parent)
         self._is_busy = False
         self._is_tagging = False
+        self._is_generating_release_doc = False
         self._status_message = "Ready"
         self._progress = 0
         self._worker = None
         self._tag_worker = None
+        self._release_doc_worker = None
 
         # Font size & UI Scaling
         user_cfg = _load_user_settings()
@@ -1404,6 +1407,10 @@ class DevOpsBackend(QObject):
     @Property(bool, notify=isTaggingChanged)
     def isTagging(self) -> bool:
         return bool(getattr(self, "_is_tagging", False))
+
+    @Property(bool, notify=isGeneratingReleaseDocChanged)
+    def isGeneratingReleaseDoc(self) -> bool:
+        return bool(getattr(self, "_is_generating_release_doc", False))
 
     @Property(str, notify=statusMessageChanged)
     def statusMessage(self):
@@ -3706,10 +3713,7 @@ class DevOpsBackend(QObject):
 
     @Slot()
     def generate_tagday_report_async(self):
-        """Generates the Tag Day release report in background."""
-        if self._is_busy:
-            return
-
+        """Generates the Tag Day release report in background using a dedicated worker."""
         def _work(worker):
             worker.log_message.emit("Generating Tag Day release notes report...")
             reports_dir = self.get_effective_reports_dir()
@@ -3724,7 +3728,7 @@ class DevOpsBackend(QObject):
             worker.log_message.emit(f"Tag Day report generated successfully: {os.path.join(reports_dir, devops_helper.TAGDAY_FILE_MD)}")
             return "Tag Day report generated"
 
-        self._run_worker(_work, "Generating Tag Day report...")
+        return self._run_release_doc_worker(_work, "Generating Tag Day report...")
 
     @Slot()
     def generate_storage_report_async(self):
@@ -3780,10 +3784,7 @@ class DevOpsBackend(QObject):
 
     @Slot()
     def generate_revision_report_async(self):
-        """Generates the Release Notes / REVISION.md report in background."""
-        if self._is_busy:
-            return
-
+        """Generates the Release Notes / REVISION.md report in background using a dedicated worker."""
         def _work(worker):
             worker.log_message.emit("Generating Release Notes (REVISION.md)...")
             reports_dir = self.get_effective_reports_dir()
@@ -3798,7 +3799,7 @@ class DevOpsBackend(QObject):
             worker.log_message.emit(f"Release Notes updated successfully: {revision_md_path}")
             return "Release Notes generated successfully"
 
-        self._run_worker(_work, "Generating Release Notes...")
+        return self._run_release_doc_worker(_work, "Generating Release Notes...")
 
     @Slot()
     def open_revision_file(self):
@@ -6201,6 +6202,35 @@ class DevOpsBackend(QObject):
         )
         self._worker.start()
         return self._worker
+
+    def _run_release_doc_worker(self, task_func, label="Generating release document..."):
+        """Runs a release-document generation task on a dedicated worker independent of global background jobs."""
+        if getattr(self, "_is_generating_release_doc", False):
+            return None
+
+        logger.info(f"Starting release document task: {label}")
+        self._is_generating_release_doc = True
+        self.isGeneratingReleaseDocChanged.emit()
+
+        def _on_release_doc_finished(success, result):
+            self._is_generating_release_doc = False
+            self._release_doc_worker = None
+            self.isGeneratingReleaseDocChanged.emit()
+            if success:
+                msg = result if isinstance(result, str) and result else "Release document generated"
+                logger.info(f"[COMPLETED] {msg}")
+                self.logMessage.emit(f"✅ {msg}")
+            else:
+                err_text = str(result or "Unknown error")
+                logger.error(f"[FAILED] {err_text}")
+                self.logMessage.emit(f"❌ {err_text}")
+
+        worker = TaskWorker(task_func)
+        self._release_doc_worker = worker
+        worker.log_message.connect(self._on_worker_log)
+        worker.finished_task.connect(_on_release_doc_finished)
+        worker.start()
+        return worker
 
     def _on_worker_progress(self, percent, message):
         self._progress = percent
